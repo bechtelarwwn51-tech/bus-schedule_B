@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>週期排班推薦</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700;900&family=JetBrains+Mono:wght@400;600&display=swap">
+  <link rel="stylesheet" href="/style.css">
+  <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#/">
+      <span class="brand-mark" aria-hidden="true">
+        <svg width="22" height="22" viewBox="0 0 22 22"><path d="M2 16 H6 V8 H10 V5 H14 V11 H18 V16 H20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round"/></svg>
+      </span>
+      <span>
+        <b>週期排班推薦</b>
+        <small>依各時段上下車人數推薦每週循環班表</small>
+      </span>
+    </a>
+    <nav class="topnav">
+      <a href="#/" id="nav-routes">路線列表</a>
+      <button type="button" class="btn btn-sm" id="nav-auth" hidden></button>
+      <a href="#/new" class="btn btn-primary" id="nav-new">＋ 新增路線</a>
+    </nav>
+  </header>
+
+  <main id="app" class="page" aria-live="polite"></main>
+
+  <dialog id="auth-dialog" class="modal">
+    <form id="auth-form" method="dialog" class="modal-box">
+      <h2>管理員解鎖</h2>
+      <p class="muted">瀏覽預測圖表、排班區間與下載班表不需密碼；新增或刪除路線、開關蒐集、匯入資料與核定方案需先驗證管理密碼。</p>
+      <label class="field">管理密碼
+        <input type="password" id="auth-pwd" placeholder="請輸入管理密碼" autocomplete="current-password">
+      </label>
+      <div id="auth-err"></div>
+      <div class="row" style="justify-content:flex-end">
+        <button type="button" class="btn" id="auth-cancel">取消</button>
+        <button type="submit" class="btn btn-primary" id="auth-submit">解鎖</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "route_id": "R002",
+  "route_name": "試辦 B 線",
+  "direction": "去程",
+  "stops": [
+    {
+      "seq": 1,
+      "stop_id": "S01",
+      "stop_name": "木柵捷運站"
+    },
+    {
+      "seq": 2,
+      "stop_id": "S02",
+      "stop_name": "木柵市場"
+    },
+    {
+      "seq": 3,
+      "stop_id": "S03",
+      "stop_name": "興隆路口"
+    },
+    {
+      "seq": 4,
+      "stop_id": "S04",
+      "stop_name": "政大二街"
+    },
+    {
+      "seq": 5,
+      "stop_id": "S05",
+      "stop_name": "指南路口"
+    },
+    {
+      "seq": 6,
+      "stop_id": "S06",
+      "stop_name": "動物園"
+    }
+  ],
+  "params": {
+    "seat_capacity": 60,
+    "fleet_size": 7,
+    "one_way_minutes": 25,
+    "layover_minutes": 8,
+    "target_load_factor": 0.8,
+    "max_headway_minutes": 30
+  }
+}
