@@ -1,17 +1,19 @@
 """資料庫連線與資料表（DFD 的 D1～D4 ＋ 臺北公車即時蒐集設定）
 
 支援雙模式：
-- 雲端模式：設定 TURSO_DATABASE_URL（與 TURSO_AUTH_TOKEN）時，透過 Turso Hrana v2 HTTP API 連線
+- 雲端模式：設定 TURSO_DATABASE_URL（與 TURSO_AUTH_TOKEN）時，透過 Turso Hrana v2 HTTP Keep-Alive 連線池存取
 - 本機模式：未設定時，自動使用本機 SQLite（data/bus.db 或 DB_PATH 環境變數）
 """
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import os
 import sqlite3
-import urllib.error
-import urllib.request
+import ssl
+import threading
+import urllib.parse
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -37,6 +39,32 @@ def load_dotenv() -> None:
 load_dotenv()
 
 DB_PATH = Path(os.environ.get("DB_PATH") or (ROOT_DIR / "data" / "bus.db"))
+
+# 每個工作執行緒各自維護 Keep-Alive HTTPS 連線池，省去重複 DNS + TCP + TLS 握手延遲
+_http_local = threading.local()
+_ssl_ctx = ssl.create_default_context()
+
+
+def _get_http_conn(scheme: str, netloc: str, force_new: bool = False) -> http.client.HTTPConnection:
+    conns: dict[tuple[str, str], http.client.HTTPConnection] = getattr(_http_local, "conns", None)
+    if conns is None:
+        conns = {}
+        _http_local.conns = conns
+    key = (scheme, netloc)
+    if force_new and key in conns:
+        try:
+            conns[key].close()
+        except Exception:
+            pass
+        del conns[key]
+    conn = conns.get(key)
+    if conn is None:
+        if scheme == "https":
+            conn = http.client.HTTPSConnection(netloc, timeout=25, context=_ssl_ctx)
+        else:
+            conn = http.client.HTTPConnection(netloc, timeout=25)
+        conns[key] = conn
+    return conn
 
 
 class TursoError(RuntimeError):
@@ -145,39 +173,62 @@ def _split_sql_script(script: str) -> list[str]:
 
 
 class TursoConnection:
-    """透過 Turso Hrana v2 `/v2/pipeline` 提供與 sqlite3.Connection 一致的介面"""
+    """透過 Turso Hrana v2 `/v2/pipeline` 提供與 sqlite3.Connection 一致的介面（具 Keep-Alive 連線重用）"""
 
-    BATCH_SIZE = 200
+    BATCH_SIZE = 1000
 
-    def __init__(self, base_url: str, auth_token: str = ""):
+    def __init__(self, base_url: str, auth_token: str = "", readonly: bool = False):
         self._base_url = _normalize_turso_url(base_url)
         self._auth_token = auth_token.strip()
+        self._readonly = readonly
         self._baton: str | None = None
         self._closed = False
-        self._in_tx = False
-        self._fk_enabled = False
+        self._tx_depth = 0
+        self._fk_enabled = readonly     # 唯讀模式不需送 PRAGMA foreign_keys = ON
 
-    def _send(self, requests_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        if self._closed:
-            raise TursoError("連線已關閉")
-        payload: dict[str, Any] = {"requests": requests_list}
-        if self._baton:
-            payload["baton"] = self._baton
-        body = json.dumps(payload).encode("utf-8")
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    def _post_json(self, body: bytes) -> dict[str, Any]:
+        parsed = urllib.parse.urlsplit(self._base_url)
+        scheme = parsed.scheme or "https"
+        netloc = parsed.netloc
+        base_path = parsed.path.rstrip("/")
+        path = f"{base_path}/v2/pipeline"
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Connection": "keep-alive",
+        }
         if self._auth_token:
             headers["Authorization"] = f"Bearer {self._auth_token}"
-        req = urllib.request.Request(f"{self._base_url}/v2/pipeline", data=body, headers=headers, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=25) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", errors="replace")
-            raise TursoError(f"Turso HTTP {e.code}：{detail}") from e
-        except urllib.error.URLError as e:
-            raise TursoError(f"無法連線至 Turso：{e.reason}") from e
 
-        self._baton = data.get("baton")
+        for attempt in (0, 1):
+            conn = _get_http_conn(scheme, netloc, force_new=(attempt > 0))
+            try:
+                conn.request("POST", path, body=body, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                if resp.status >= 400:
+                    raise TursoError(f"Turso HTTP {resp.status}：{raw.decode('utf-8', errors='replace')}")
+                return json.loads(raw.decode("utf-8"))
+            except TursoError:
+                raise
+            except (http.client.HTTPException, OSError, ConnectionError) as e:
+                if attempt == 0:
+                    continue
+                raise TursoError(f"無法連線至 Turso：{e}") from e
+        raise TursoError("無法連線至 Turso")
+
+    def _send(self, requests_list: list[dict[str, Any]], stateless_close: bool = False) -> list[dict[str, Any]]:
+        if self._closed:
+            raise TursoError("連線已關閉")
+        reqs = list(requests_list)
+        if stateless_close and not self._baton and self._tx_depth == 0:
+            reqs.append({"type": "close"})
+        payload: dict[str, Any] = {"requests": reqs}
+        if self._baton:
+            payload["baton"] = self._baton
+        data = self._post_json(json.dumps(payload).encode("utf-8"))
+
+        self._baton = None if (stateless_close and self._tx_depth == 0) else data.get("baton")
         if data.get("base_url"):
             self._base_url = _normalize_turso_url(data["base_url"])
 
@@ -195,6 +246,14 @@ class TursoConnection:
         return []
 
     @staticmethod
+    def _make_stmt(sql: str, params: Iterable[Any] = ()) -> dict[str, Any]:
+        stmt: dict[str, Any] = {"sql": sql}
+        args = [_encode_arg(v) for v in params]
+        if args:
+            stmt["args"] = args
+        return stmt
+
+    @staticmethod
     def _parse_exec_result(item: dict[str, Any]) -> TursoCursor:
         res = (item.get("response") or {}).get("result") or {}
         cols = [c.get("name", "") for c in (res.get("cols") or [])]
@@ -208,13 +267,24 @@ class TursoConnection:
         return TursoCursor(rows, rowcount=rowcount, lastrowid=lastrowid)
 
     def execute(self, sql: str, params: Iterable[Any] = ()) -> TursoCursor:
-        stmt: dict[str, Any] = {"sql": sql}
-        args = [_encode_arg(v) for v in params]
-        if args:
-            stmt["args"] = args
+        stmt = self._make_stmt(sql, params)
+        stateless = self._readonly and self._tx_depth == 0 and not self._baton
         reqs = self._ensure_fk() + [{"type": "execute", "stmt": stmt}]
-        results = self._send(reqs)
-        return self._parse_exec_result(results[-1])
+        results = self._send(reqs, stateless_close=stateless)
+        idx = -2 if stateless else -1
+        return self._parse_exec_result(results[idx])
+
+    def execute_batch(self, queries: list[tuple[str, Iterable[Any]]]) -> list[TursoCursor]:
+        """一次送出多條查詢，只耗費單趟網路來回（1 RTT）"""
+        if not queries:
+            return []
+        stateless = self._readonly and self._tx_depth == 0 and not self._baton
+        fk = self._ensure_fk()
+        reqs = fk + [{"type": "execute", "stmt": self._make_stmt(sql, p)} for sql, p in queries]
+        results = self._send(reqs, stateless_close=stateless)
+        start = len(fk)
+        end = start + len(queries)
+        return [self._parse_exec_result(r) for r in results[start:end]]
 
     def executemany(self, sql: str, seq_of_params: Iterable[Iterable[Any]]) -> TursoCursor:
         items = list(seq_of_params)
@@ -224,12 +294,10 @@ class TursoConnection:
         last_id: int | None = None
         for i in range(0, len(items), self.BATCH_SIZE):
             chunk = items[i:i + self.BATCH_SIZE]
-            reqs = self._ensure_fk() + [
-                {"type": "execute", "stmt": {"sql": sql, "args": [_encode_arg(v) for v in p]}}
-                for p in chunk
-            ]
+            fk = self._ensure_fk()
+            reqs = fk + [{"type": "execute", "stmt": self._make_stmt(sql, p)} for p in chunk]
             results = self._send(reqs)
-            exec_results = results[-len(chunk):]
+            exec_results = results[len(fk):len(fk) + len(chunk)]
             for r in exec_results:
                 cur = self._parse_exec_result(r)
                 total_affected += cur.rowcount
@@ -245,19 +313,27 @@ class TursoConnection:
         self._send(reqs)
 
     def __enter__(self) -> TursoConnection:
-        if not self._in_tx:
+        if self._tx_depth == 0:
+            self._readonly = False
             self.execute("BEGIN")
-            self._in_tx = True
+        self._tx_depth += 1
         return self
 
     def __exit__(self, exc_type, exc, tb) -> bool:
-        if self._in_tx:
-            self._in_tx = False
-            try:
-                self.execute("ROLLBACK" if exc_type is not None else "COMMIT")
-            except Exception:
-                if exc_type is None:
-                    raise
+        if self._tx_depth > 0:
+            self._tx_depth -= 1
+            if self._tx_depth == 0:
+                try:
+                    reqs = [
+                        {"type": "execute", "stmt": {"sql": "ROLLBACK" if exc_type is not None else "COMMIT"}},
+                        {"type": "close"},
+                    ]
+                    self._send(reqs)
+                    self._baton = None
+                except Exception:
+                    self._baton = None
+                    if exc_type is None:
+                        raise
         return False
 
     def close(self) -> None:
@@ -273,19 +349,27 @@ class TursoConnection:
             self._closed = True
 
 
+def batch_queries(conn: sqlite3.Connection | TursoConnection, queries: list[tuple[str, Iterable[Any]]]) -> list[Any]:
+    """相容 Turso 與本機 SQLite 的批次查詢輔助函式（Turso 模式下單趟 HTTP 完成所有查詢）"""
+    if isinstance(conn, TursoConnection):
+        return conn.execute_batch(queries)
+    return [conn.execute(sql, tuple(params)) for sql, params in queries]
+
+
 def db_mode() -> str:
     return "turso" if os.environ.get("TURSO_DATABASE_URL", "").strip() else "sqlite"
 
 
-def get_conn() -> sqlite3.Connection | TursoConnection:
+def get_conn(readonly: bool = False) -> sqlite3.Connection | TursoConnection:
     turso_url = os.environ.get("TURSO_DATABASE_URL", "").strip()
     if turso_url:
         token = os.environ.get("TURSO_AUTH_TOKEN", "").strip()
-        return TursoConnection(turso_url, token)
+        return TursoConnection(turso_url, token, readonly=readonly)
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
+    if not readonly:
+        conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
@@ -329,8 +413,10 @@ CREATE TABLE IF NOT EXISTS records (
     PRIMARY KEY (route_id, service_date, trip_id, stop_seq)
 );
 CREATE INDEX IF NOT EXISTS idx_records_route_date ON records(route_id, service_date);
+CREATE INDEX IF NOT EXISTS idx_records_date_source ON records(service_date, source);
+CREATE INDEX IF NOT EXISTS idx_records_route_stop_date ON records(route_id, stop_seq, service_date);
 
--- D3 預測結果（匯入新資料時清空，下次查詢時重算）
+-- D3 預測結果
 CREATE TABLE IF NOT EXISTS forecasts (
     route_id    TEXT NOT NULL REFERENCES routes(route_id) ON DELETE CASCADE,
     day_type    TEXT NOT NULL,

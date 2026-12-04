@@ -9,6 +9,7 @@ import sqlite3
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 
+from .db import batch_queries
 from .repo import NotFound
 
 TW = timezone(timedelta(hours=8))
@@ -37,7 +38,8 @@ def _to_int(value) -> int:
     return n
 
 
-def import_rows(conn: sqlite3.Connection, route_id: str, rows: list[tuple[int, dict]]) -> dict:
+def import_rows(conn: sqlite3.Connection, route_id: str, rows: list[tuple[int, dict]],
+                invalidate_forecast: bool = True) -> dict:
     route = conn.execute("SELECT direction FROM routes WHERE route_id = ?", (route_id,)).fetchone()
     if route is None:
         raise NotFound(f"找不到路線 {route_id}")
@@ -166,9 +168,10 @@ def import_rows(conn: sqlite3.Connection, route_id: str, rows: list[tuple[int, d
             "arrival_time, boarding, alighting, onboard, source, quality) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             to_insert,
         )
-        # 有新資料，舊的預測結果作廢
-        conn.execute("DELETE FROM forecasts WHERE route_id = ?", (route_id,))
-        conn.execute("DELETE FROM forecast_meta WHERE route_id = ?", (route_id,))
+        if invalidate_forecast:
+            # 手動匯入新資料時，舊的預測結果立即作廢重算；背景蒐集則由背景執行緒平滑更新快取
+            conn.execute("DELETE FROM forecasts WHERE route_id = ?", (route_id,))
+            conn.execute("DELETE FROM forecast_meta WHERE route_id = ?", (route_id,))
 
     return {
         "total_rows": len(rows),
@@ -184,9 +187,9 @@ def import_rows(conn: sqlite3.Connection, route_id: str, rows: list[tuple[int, d
 def records_summary(conn: sqlite3.Connection, route_id: str) -> dict:
     from .timeslots import DAY_TYPES, day_type_of
 
-    if conn.execute("SELECT 1 FROM routes WHERE route_id = ?", (route_id,)).fetchone() is None:
-        raise NotFound(f"找不到路線 {route_id}")
-    rows = conn.execute("""
+    c_exist, c_rows, c_partial, c_live = batch_queries(conn, [
+        ("SELECT 1 FROM routes WHERE route_id = ?", (route_id,)),
+        ("""
         SELECT service_date,
                COUNT(DISTINCT trip_id) AS trips,
                COUNT(*) AS n,
@@ -194,13 +197,20 @@ def records_summary(conn: sqlite3.Connection, route_id: str) -> dict:
                SUM(CASE WHEN quality = 0 THEN 1 ELSE 0 END) AS missing_n,
                SUM(CASE WHEN quality > 0 THEN boarding ELSE 0 END) AS boarding
         FROM records WHERE route_id = ? GROUP BY service_date ORDER BY service_date
-    """, (route_id,)).fetchall()
-    partial_trips = conn.execute("""
+        """, (route_id,)),
+        ("""
         SELECT COUNT(*) FROM (
             SELECT service_date, trip_id FROM records
             WHERE route_id = ? GROUP BY service_date, trip_id HAVING MIN(quality) = 0
         )
-    """, (route_id,)).fetchone()[0]
+        """, (route_id,)),
+        ("SELECT 1 FROM records WHERE route_id = ? AND source = 'taipei_live' LIMIT 1", (route_id,)),
+    ])
+    if c_exist.fetchone() is None:
+        raise NotFound(f"找不到路線 {route_id}")
+    rows = c_rows.fetchall()
+    partial_trips = c_partial.fetchone()[0]
+    has_live = c_live.fetchone() is not None
     by_type = {k: {"label": v, "days": 0, "avg_trips": 0, "avg_boarding": 0} for k, v in DAY_TYPES.items()}
     for r in rows:
         t = by_type[day_type_of(date.fromisoformat(r["service_date"]))]
@@ -211,9 +221,6 @@ def records_summary(conn: sqlite3.Connection, route_id: str) -> dict:
         if t["days"]:
             t["avg_trips"] = round(t["avg_trips"] / t["days"], 1)
             t["avg_boarding"] = round(t["avg_boarding"] / t["days"])
-    has_live = conn.execute(
-        "SELECT 1 FROM records WHERE route_id = ? AND source = 'taipei_live' LIMIT 1", (route_id,)
-    ).fetchone() is not None
     total_trips = sum(r["trips"] for r in rows)
     return {
         "record_count": sum(r["n"] for r in rows),

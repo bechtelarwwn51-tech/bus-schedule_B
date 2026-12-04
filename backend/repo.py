@@ -1,6 +1,7 @@
 """路線資料的新增、查詢、刪除（DFD 1.0 管理路線）"""
 import json
 
+from .db import batch_queries
 from .models import Route, RouteParams
 
 PARAM_FIELDS = (
@@ -58,18 +59,18 @@ def update_route_params(conn, route_id: str, params: RouteParams) -> dict:
 
 
 def get_route(conn, route_id: str) -> dict:
-    """回傳格式和 route.json 相同，若有綁定臺北公車蒐集會一併附上 collector 資訊"""
-    r = conn.execute("SELECT * FROM routes WHERE route_id = ?", (route_id,)).fetchone()
+    """回傳格式和 route.json 相同，若有綁定臺北公車蒐集會一併附上 collector 資訊（單趟批次查詢）"""
+    c_route, c_stops, c_col = batch_queries(conn, [
+        ("SELECT * FROM routes WHERE route_id = ?", (route_id,)),
+        ("SELECT seq, stop_id, stop_name FROM stops WHERE route_id = ? ORDER BY seq", (route_id,)),
+        ("SELECT tp_route_id, tp_match_ids, tp_route_name, go_back, enabled, last_trip_at, saved_trips "
+         "FROM collector_sources WHERE route_id = ?", (route_id,)),
+    ])
+    r = c_route.fetchone()
     if r is None:
         raise NotFound(f"找不到路線 {route_id}")
-    stops = conn.execute(
-        "SELECT seq, stop_id, stop_name FROM stops WHERE route_id = ? ORDER BY seq", (route_id,)
-    ).fetchall()
-    col = conn.execute(
-        "SELECT tp_route_id, tp_match_ids, tp_route_name, go_back, enabled, last_trip_at, saved_trips "
-        "FROM collector_sources WHERE route_id = ?",
-        (route_id,),
-    ).fetchone()
+    stops = c_stops.fetchall()
+    col = c_col.fetchone()
     out = {
         "schema_version": "1.0",
         "route_id": r["route_id"],

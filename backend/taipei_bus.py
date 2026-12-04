@@ -17,12 +17,14 @@ import threading
 import time
 import urllib.request
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
-from .db import db_mode, get_conn
+from .db import batch_queries, db_mode, get_conn
+from .forecast import compute_forecast
 from .importer import import_rows
 from .repo import NotFound
+from .timeslots import day_type_of
 
 TW = timezone(timedelta(hours=8))
 BLOB_BASE = "https://tcgbusfs.blob.core.windows.net/blobbus"
@@ -465,23 +467,22 @@ def set_collector_enabled(conn, route_id: str, enabled: bool) -> dict[str, Any]:
 
 
 def get_route_live_status(conn, route_id: str) -> dict[str, Any]:
-    col = conn.execute(
-        "SELECT * FROM collector_sources WHERE route_id = ?", (route_id,)
-    ).fetchone()
+    today = service_date_of(now_tw())
+    c_col, c_live, c_stops, c_today = batch_queries(conn, [
+        ("SELECT * FROM collector_sources WHERE route_id = ?", (route_id,)),
+        ("SELECT bus_id, service_date, trip_id, started_at, updated_at, last_seq, last_stop_name, "
+         "last_onboard, last_level, car_on_stop, stops_json "
+         "FROM live_trips WHERE route_id = ? ORDER BY last_seq DESC, updated_at DESC", (route_id,)),
+        ("SELECT COUNT(*) FROM stops WHERE route_id = ?", (route_id,)),
+        ("SELECT COUNT(DISTINCT trip_id) FROM records WHERE route_id = ? AND service_date = ? AND source = 'taipei_live'",
+         (route_id, today)),
+    ])
+    col = c_col.fetchone()
     if col is None:
         return {"bound": False}
-    live_rows = conn.execute(
-        "SELECT bus_id, service_date, trip_id, started_at, updated_at, last_seq, last_stop_name, "
-        "last_onboard, last_level, car_on_stop, stops_json "
-        "FROM live_trips WHERE route_id = ? ORDER BY last_seq DESC, updated_at DESC",
-        (route_id,),
-    ).fetchall()
-    n_stops = conn.execute("SELECT COUNT(*) FROM stops WHERE route_id = ?", (route_id,)).fetchone()[0]
-    today = service_date_of(now_tw())
-    today_trips = conn.execute(
-        "SELECT COUNT(DISTINCT trip_id) FROM records WHERE route_id = ? AND service_date = ? AND source = 'taipei_live'",
-        (route_id, today),
-    ).fetchone()[0]
+    live_rows = c_live.fetchall()
+    n_stops = c_stops.fetchone()[0]
+    today_trips = c_today.fetchone()[0]
     buses = []
     for r in live_rows:
         stops_map = json.loads(r["stops_json"])
@@ -528,13 +529,18 @@ class BusCollector:
 
     def status_dict(self, conn) -> dict[str, Any]:
         today = service_date_of(now_tw())
-        enabled_routes = conn.execute("SELECT COUNT(*) FROM collector_sources WHERE enabled = 1").fetchone()[0]
-        total_sources = conn.execute("SELECT COUNT(*) FROM collector_sources").fetchone()[0]
-        active_buses = conn.execute("SELECT COUNT(*) FROM live_trips").fetchone()[0]
-        saved_today = conn.execute(
-            "SELECT COUNT(DISTINCT route_id || ':' || trip_id) FROM records WHERE service_date = ? AND source = 'taipei_live'",
-            (today,),
-        ).fetchone()[0]
+        row = conn.execute("""
+            SELECT
+              (SELECT COUNT(*) FROM collector_sources WHERE enabled = 1) AS enabled_routes,
+              (SELECT COUNT(*) FROM collector_sources) AS total_sources,
+              (SELECT COUNT(*) FROM live_trips) AS active_buses,
+              (SELECT COUNT(DISTINCT route_id || ':' || trip_id) FROM records
+               WHERE service_date = ? AND source = 'taipei_live') AS saved_today
+        """, (today,)).fetchone()
+        enabled_routes = row["enabled_routes"]
+        total_sources = row["total_sources"]
+        active_buses = row["active_buses"]
+        saved_today = row["saved_today"]
         state = self.state
         if not self.enabled_env:
             state = "disabled"
@@ -590,12 +596,14 @@ class BusCollector:
             self._poll_lock.release()
 
     def _load_route_context(self, conn, route_id: str, tp_route_id: str, go_back: str) -> dict[str, Any] | None:
-        r = conn.execute("SELECT direction, one_way_minutes FROM routes WHERE route_id = ?", (route_id,)).fetchone()
+        c_r, c_s = batch_queries(conn, [
+            ("SELECT direction, one_way_minutes FROM routes WHERE route_id = ?", (route_id,)),
+            ("SELECT seq, stop_id, stop_name FROM stops WHERE route_id = ? ORDER BY seq", (route_id,)),
+        ])
+        r = c_r.fetchone()
         if r is None:
             return None
-        stop_rows = conn.execute(
-            "SELECT seq, stop_id, stop_name FROM stops WHERE route_id = ? ORDER BY seq", (route_id,)
-        ).fetchall()
+        stop_rows = c_s.fetchall()
         if len(stop_rows) < 2:
             return None
         stop_list = [dict(s) for s in stop_rows]
@@ -614,7 +622,8 @@ class BusCollector:
             "n_stops": len(stop_list),
         }
 
-    def _save_trip_if_complete(self, conn, route_id: str, ctx: dict[str, Any], trip: dict[str, Any]) -> bool:
+    def _save_trip_if_complete(self, conn, route_id: str, ctx: dict[str, Any], trip: dict[str, Any],
+                               touched_forecasts: set[tuple[str, str]] | None = None) -> bool:
         rows = _finalize_trip_rows(
             route_id=route_id,
             direction=ctx["direction"],
@@ -625,17 +634,20 @@ class BusCollector:
         )
         if not rows:
             return False
-        res = import_rows(conn, route_id, rows)
+        res = import_rows(conn, route_id, rows, invalidate_forecast=False)
         if res["accepted_trips"] > 0:
             conn.execute(
                 "UPDATE collector_sources SET saved_trips = saved_trips + 1, last_trip_at = ? WHERE route_id = ?",
                 (now_tw().strftime("%Y-%m-%d %H:%M:%S"), route_id),
             )
+            if touched_forecasts is not None:
+                touched_forecasts.add((route_id, day_type_of(date.fromisoformat(trip["service_date"]))))
             return True
         return False
 
     def _flush_stale_only(self, conn, sources: list[Any], now: datetime) -> int:
         saved = 0
+        touched: set[tuple[str, str]] = set()
         with conn:
             for src in sources:
                 route_id = src["route_id"]
@@ -650,13 +662,16 @@ class BusCollector:
                             "trip_id": r["trip_id"],
                             "stops": json.loads(r["stops_json"]),
                         }
-                        if self._save_trip_if_complete(conn, route_id, ctx, trip):
+                        if self._save_trip_if_complete(conn, route_id, ctx, trip, touched):
                             saved += 1
                         conn.execute("DELETE FROM live_trips WHERE route_id = ? AND bus_id = ?", (route_id, r["bus_id"]))
+        for rid, dt in touched:
+            compute_forecast(conn, rid, dt)
         return saved
 
     def _process_events(self, conn, sources: list[Any], events: list[dict[str, Any]], now: datetime) -> int:
         saved_count = 0
+        touched: set[tuple[str, str]] = set()
         # 依路線索引啟用的監聽設定
         contexts: dict[str, dict[str, Any]] = {}
         match_lookup: dict[tuple[str, str], list[str]] = defaultdict(list)
@@ -672,25 +687,26 @@ class BusCollector:
         if not contexts:
             return 0
 
-        # 載入目前進行中的班次
+        # 單趟查詢載入所有監聽路線目前進行中的班次
         active: dict[tuple[str, str], dict[str, Any]] = {}
-        for rid in contexts:
-            for r in conn.execute("SELECT * FROM live_trips WHERE route_id = ?", (rid,)).fetchall():
-                active[(rid, r["bus_id"])] = {
-                    "route_id": rid,
-                    "bus_id": r["bus_id"],
-                    "service_date": r["service_date"],
-                    "trip_id": r["trip_id"],
-                    "started_at": r["started_at"],
-                    "updated_at": r["updated_at"],
-                    "last_seq": int(r["last_seq"]),
-                    "last_stop_name": r["last_stop_name"],
-                    "last_onboard": int(r["last_onboard"]),
-                    "last_level": int(r["last_level"]),
-                    "car_on_stop": r["car_on_stop"],
-                    "stops": json.loads(r["stops_json"]),
-                    "dirty": False,
-                }
+        marks = ",".join("?" * len(contexts))
+        for r in conn.execute(f"SELECT * FROM live_trips WHERE route_id IN ({marks})", tuple(contexts.keys())).fetchall():
+            rid = r["route_id"]
+            active[(rid, r["bus_id"])] = {
+                "route_id": rid,
+                "bus_id": r["bus_id"],
+                "service_date": r["service_date"],
+                "trip_id": r["trip_id"],
+                "started_at": r["started_at"],
+                "updated_at": r["updated_at"],
+                "last_seq": int(r["last_seq"]),
+                "last_stop_name": r["last_stop_name"],
+                "last_onboard": int(r["last_onboard"]),
+                "last_level": int(r["last_level"]),
+                "car_on_stop": r["car_on_stop"],
+                "stops": json.loads(r["stops_json"]),
+                "dirty": False,
+            }
 
         to_delete: set[tuple[str, str]] = set()
 
@@ -712,7 +728,7 @@ class BusCollector:
                     for rid in target_routes:
                         key = (rid, bus_id)
                         if key in active:
-                            if self._save_trip_if_complete(conn, rid, contexts[rid], active[key]):
+                            if self._save_trip_if_complete(conn, rid, contexts[rid], active[key], touched):
                                 saved_count += 1
                             del active[key]
                             to_delete.add(key)
@@ -742,7 +758,7 @@ class BusCollector:
                         prev_dt = datetime.fromisoformat(trip["updated_at"])
                         gap_limit = timedelta(minutes=max(NEW_TRIP_GAP_MIN, ctx["one_way_minutes"] + 10))
                         if seq < trip["last_seq"] - 2 or (dt - prev_dt) > gap_limit:
-                            if self._save_trip_if_complete(conn, rid, ctx, trip):
+                            if self._save_trip_if_complete(conn, rid, ctx, trip, touched):
                                 saved_count += 1
                             trip = None
                             to_delete.add(key)
@@ -798,7 +814,7 @@ class BusCollector:
 
                     # 抵達終點站且離站 -> 立即完跑入庫
                     if seq == ctx["n_stops"] and car_on_stop == "0":
-                        if self._save_trip_if_complete(conn, rid, ctx, trip):
+                        if self._save_trip_if_complete(conn, rid, ctx, trip, touched):
                             saved_count += 1
                         del active[key]
                         to_delete.add(key)
@@ -808,7 +824,7 @@ class BusCollector:
                 upd = datetime.fromisoformat(trip["updated_at"])
                 if (now - upd) >= timedelta(minutes=TRIP_STALE_MIN):
                     rid = trip["route_id"]
-                    if self._save_trip_if_complete(conn, rid, contexts[rid], trip):
+                    if self._save_trip_if_complete(conn, rid, contexts[rid], trip, touched):
                         saved_count += 1
                     del active[key]
                     to_delete.add(key)
@@ -832,6 +848,10 @@ class BusCollector:
                     "car_on_stop, stops_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     dirty_rows,
                 )
+
+        # 有新班次入庫時，直接在背景執行緒把預測預熱更新好，前端點開即可秒讀
+        for rid, dt_type in touched:
+            compute_forecast(conn, rid, dt_type)
 
         return saved_count
 

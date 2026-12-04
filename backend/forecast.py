@@ -11,6 +11,7 @@ from collections import defaultdict
 from datetime import date
 from statistics import pstdev
 
+from .db import batch_queries
 from .repo import NotFound
 from .timeslots import (
     DAY_END, DAY_START, DAY_TYPES, HISTORY_DAYS, SLOT_COUNT, SLOT_MIN,
@@ -148,10 +149,11 @@ def compute_forecast(conn: sqlite3.Connection, route_id: str, day_type: str) -> 
             out.append((route_id, day_type, seq, slot, round(b, 2), round(max(0.0, b - Z80 * b_sd), 2),
                         round(b + Z80 * b_sd, 2), round(a, 2), round(o, 2), round(o + Z80 * o_sd, 2)))
 
-    conn.execute("DELETE FROM forecasts WHERE route_id = ? AND day_type = ?", (route_id, day_type))
-    conn.executemany("INSERT INTO forecasts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", out)
-    conn.execute("INSERT OR REPLACE INTO forecast_meta (route_id, day_type, dates_used) VALUES (?, ?, ?)",
-                 (route_id, day_type, json.dumps(dates)))
+    with conn:
+        conn.execute("DELETE FROM forecasts WHERE route_id = ? AND day_type = ?", (route_id, day_type))
+        conn.executemany("INSERT INTO forecasts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", out)
+        conn.execute("INSERT OR REPLACE INTO forecast_meta (route_id, day_type, dates_used) VALUES (?, ?, ?)",
+                     (route_id, day_type, json.dumps(dates)))
     return dates
 
 
@@ -163,24 +165,39 @@ def ensure_forecast(conn, route_id: str, day_type: str) -> list[str]:
     return json.loads(meta["dates_used"])
 
 
-def load_forecast(conn, route_id: str, day_type: str) -> dict[int, list[sqlite3.Row]]:
-    """回傳 {站序: [各時段的預測列]}"""
-    ensure_forecast(conn, route_id, day_type)
+def load_forecast(conn, route_id: str, day_type: str) -> tuple[list[str], dict[int, list[Any]]]:
+    """單趟讀取（dates_used, {站序: [各時段的預測列]}），快取未命中時才計算"""
+    c_meta, c_rows = batch_queries(conn, [
+        ("SELECT dates_used FROM forecast_meta WHERE route_id = ? AND day_type = ?", (route_id, day_type)),
+        ("SELECT * FROM forecasts WHERE route_id = ? AND day_type = ? ORDER BY stop_seq, slot", (route_id, day_type)),
+    ])
+    meta = c_meta.fetchone()
+    rows = c_rows.fetchall()
+    if meta is None or not rows:
+        dates = compute_forecast(conn, route_id, day_type)
+        rows = conn.execute(
+            "SELECT * FROM forecasts WHERE route_id = ? AND day_type = ? ORDER BY stop_seq, slot",
+            (route_id, day_type),
+        ).fetchall()
+    else:
+        dates = json.loads(meta["dates_used"])
     by_stop: dict[int, list] = defaultdict(list)
-    for r in conn.execute("SELECT * FROM forecasts WHERE route_id = ? AND day_type = ? ORDER BY stop_seq, slot",
-                          (route_id, day_type)):
+    for r in rows:
         by_stop[r["stop_seq"]].append(r)
-    return by_stop
+    return dates, by_stop
 
 
-def route_curves(conn: sqlite3.Connection, route_id: str, day_type: str) -> dict:
+def route_curves(conn: sqlite3.Connection, route_id: str, day_type: str,
+                 preloaded: tuple[list[str], dict[int, list[Any]]] | None = None,
+                 stops_in: list[dict] | None = None) -> dict:
     """整條路線每一站的預測曲線（給「排班對照」畫面用）"""
     check_day_type(day_type)
-    stops = conn.execute("SELECT seq, stop_name FROM stops WHERE route_id = ? ORDER BY seq", (route_id,)).fetchall()
+    stops = stops_in if stops_in is not None else conn.execute(
+        "SELECT seq, stop_name FROM stops WHERE route_id = ? ORDER BY seq", (route_id,)
+    ).fetchall()
     if not stops:
         raise NotFound(f"找不到路線 {route_id}")
-    dates = ensure_forecast(conn, route_id, day_type)
-    fc = load_forecast(conn, route_id, day_type)
+    dates, fc = preloaded if preloaded is not None else load_forecast(conn, route_id, day_type)
     return {
         "slots": slot_labels(),
         "dates_used": dates,
@@ -195,14 +212,32 @@ def route_curves(conn: sqlite3.Connection, route_id: str, day_type: str) -> dict
 
 
 def stop_curve(conn: sqlite3.Connection, route_id: str, stop_seq: int, day_type: str) -> dict:
-    """單一站點的預測曲線（給前端畫圖）"""
+    """單一站點的預測曲線（快取命中時僅需 1～2 趟資料庫查詢）"""
     check_day_type(day_type)
-    stop = conn.execute("SELECT stop_id, stop_name FROM stops WHERE route_id = ? AND seq = ?",
-                        (route_id, stop_seq)).fetchone()
+    c_stop, c_meta, c_fc, c_net = batch_queries(conn, [
+        ("SELECT stop_id, stop_name FROM stops WHERE route_id = ? AND seq = ?", (route_id, stop_seq)),
+        ("SELECT dates_used FROM forecast_meta WHERE route_id = ? AND day_type = ?", (route_id, day_type)),
+        ("SELECT * FROM forecasts WHERE route_id = ? AND day_type = ? AND stop_seq = ? ORDER BY slot",
+         (route_id, day_type, stop_seq)),
+        ("SELECT 1 WHERE EXISTS (SELECT 1 FROM collector_sources WHERE route_id = ?) "
+         "OR EXISTS (SELECT 1 FROM records WHERE route_id = ? AND source = 'taipei_live')",
+         (route_id, route_id)),
+    ])
+    stop = c_stop.fetchone()
     if stop is None:
         raise NotFound(f"路線 {route_id} 沒有第 {stop_seq} 站")
-    dates = ensure_forecast(conn, route_id, day_type)
-    rows = load_forecast(conn, route_id, day_type)[stop_seq]
+    meta = c_meta.fetchone()
+    rows = c_fc.fetchall()
+    is_net_flow = c_net.fetchone() is not None
+
+    if meta is None or not rows:
+        dates = compute_forecast(conn, route_id, day_type)
+        rows = conn.execute(
+            "SELECT * FROM forecasts WHERE route_id = ? AND day_type = ? AND stop_seq = ? ORDER BY slot",
+            (route_id, day_type, stop_seq),
+        ).fetchall()
+    else:
+        dates = json.loads(meta["dates_used"])
 
     actuals = []
     if dates:
@@ -217,12 +252,6 @@ def stop_curve(conn: sqlite3.Connection, route_id: str, stop_seq: int, day_type:
                     "alighting": round(scaled["alighting"], 1),
                     "onboard": round(scaled["onboard"], 1),
                 })
-
-    is_net_flow = (
-        conn.execute("SELECT 1 FROM collector_sources WHERE route_id = ?", (route_id,)).fetchone() is not None
-        or conn.execute("SELECT 1 FROM records WHERE route_id = ? AND source = 'taipei_live' LIMIT 1",
-                        (route_id,)).fetchone() is not None
-    )
 
     return {
         "route_id": route_id,

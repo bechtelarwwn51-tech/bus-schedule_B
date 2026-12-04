@@ -158,6 +158,7 @@ tr.is-bad td { background: var(--bad-soft); }
 .timetable .hr:last-child { border-bottom: 0; }
 .timetable .h { font-family: var(--f-mono); font-weight: 600; background: var(--navy); color: var(--panel); display: grid; place-items: center; padding: 6px 0; }
 .timetable .m { display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 6px 12px; font-family: var(--f-mono); font-variant-numeric: tabular-nums; }
+.timetable .m .inf { color: var(--muted); }
 
 .plan-row { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; justify-content: space-between; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; }
 .plan-row.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }

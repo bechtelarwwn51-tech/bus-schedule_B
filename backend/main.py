@@ -36,11 +36,28 @@ DAY_TYPE = Query("weekday", pattern="^(weekday|saturday|sunday)$", description="
 
 
 def run(fn, *args, **kwargs):
-    """執行一個資料庫動作，並把錯誤轉成 HTTP 回應"""
-    conn = get_conn()
+    """執行寫入／交易型資料庫動作，成功自動 commit、失敗自動 rollback"""
+    conn = get_conn(readonly=False)
     try:
-        with conn:                      # 成功就存檔（commit），出錯就還原（rollback）
+        with conn:
             return fn(conn, *args, **kwargs)
+    except repo.NotFound as e:
+        raise HTTPException(404, str(e))
+    except repo.Conflict as e:
+        raise HTTPException(409, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except TursoError as e:
+        raise HTTPException(503, f"雲端資料庫連線異常：{e}")
+    finally:
+        conn.close()
+
+
+def run_ro(fn, *args, **kwargs):
+    """執行查詢型資料庫動作（免開交易，省去 BEGIN/COMMIT 往返延遲）"""
+    conn = get_conn(readonly=True)
+    try:
+        return fn(conn, *args, **kwargs)
     except repo.NotFound as e:
         raise HTTPException(404, str(e))
     except repo.Conflict as e:
@@ -85,7 +102,7 @@ def auth_verify(body: VerifyPasswordBody):
 
 @app.get("/api/routes", tags=["1.0 管理路線"])
 def list_routes():
-    return run(repo.list_routes)
+    return run_ro(repo.list_routes)
 
 
 @app.post("/api/routes", status_code=201, dependencies=[Depends(auth.require_admin)], tags=["1.0 管理路線"])
@@ -98,7 +115,7 @@ def create_route(route: Route):
 
 @app.get("/api/routes/{route_id}", tags=["1.0 管理路線"])
 def get_route(route_id: str):
-    return run(repo.get_route, route_id)
+    return run_ro(repo.get_route, route_id)
 
 
 @app.patch("/api/routes/{route_id}/params", dependencies=[Depends(auth.require_admin)], tags=["1.0 管理路線"])
@@ -138,7 +155,7 @@ def taipei_route_template(tp_route_id: str, go_back: str = Query("0", pattern="^
 
 @app.get("/api/collector/status", tags=["臺北公車即時蒐集"])
 def collector_status():
-    return run(taipei_bus.collector.status_dict)
+    return run_ro(taipei_bus.collector.status_dict)
 
 
 @app.post("/api/collector/poll", dependencies=[Depends(auth.require_admin)], tags=["臺北公車即時蒐集"])
@@ -151,7 +168,7 @@ def collector_poll_now():
 
 @app.get("/api/routes/{route_id}/live", tags=["臺北公車即時蒐集"])
 def route_live_status(route_id: str):
-    return run(taipei_bus.get_route_live_status, route_id)
+    return run_ro(taipei_bus.get_route_live_status, route_id)
 
 
 class CollectorToggleBody(BaseModel):
@@ -190,7 +207,7 @@ def ingest_records(route_id: str, rows: list[dict[str, Any]] = Body(..., descrip
 
 @app.get("/api/routes/{route_id}/records/summary", tags=["2.0 匯入上下車紀錄"])
 def records_summary(route_id: str):
-    return run(importer.records_summary, route_id)
+    return run_ro(importer.records_summary, route_id)
 
 
 # ---------- 3.0 預測 ----------
@@ -198,24 +215,21 @@ def records_summary(route_id: str):
 @app.get("/api/routes/{route_id}/forecast", tags=["3.0 預測"])
 def stop_forecast(route_id: str, stop_seq: int = Query(1, ge=1), day_type: str = DAY_TYPE):
     """單一站點各時段的預測上下車人數"""
-    return run(forecast.stop_curve, route_id, stop_seq, day_type)
+    return run_ro(forecast.stop_curve, route_id, stop_seq, day_type)
 
 
 # ---------- 4.0 排班區間 ----------
 
 @app.get("/api/routes/{route_id}/interval", tags=["4.0 排班區間"])
-def interval(route_id: str, day_type: str = DAY_TYPE):
-    """各時段的最短班距、最長班距與推薦班距"""
-    return run(schedule.compute_interval, route_id, day_type)
+def interval(route_id: str, day_type: str = DAY_TYPE, ref_date: str | None = Query(default=None)):
+    """各時段的最短班距、最長班距、現行實際班距與推薦班距（可指定某一天 ref_date 或預設取時段平均）"""
+    return run_ro(schedule.compute_interval, route_id, day_type, None, None, ref_date)
 
 
 @app.get("/api/routes/{route_id}/overview", tags=["4.0 排班區間"])
 def overview(route_id: str, day_type: str = DAY_TYPE):
     """排班對照：排班區間＋每一站的預測曲線，用同一條時間軸對照"""
-    def both(conn):
-        return {"interval": schedule.compute_interval(conn, route_id, day_type),
-                "curves": forecast.route_curves(conn, route_id, day_type)}
-    return run(both)
+    return run_ro(schedule.compute_overview, route_id, day_type)
 
 
 # ---------- 5.0 排班方案與週期班表 ----------
@@ -229,7 +243,7 @@ def create_plan(route_id: str):
 
 @app.get("/api/routes/{route_id}/plans", tags=["5.0 週期班表"])
 def list_plans(route_id: str):
-    return run(schedule.list_plans, route_id)
+    return run_ro(schedule.list_plans, route_id)
 
 
 @app.post("/api/plans/{plan_id}/approve", dependencies=[Depends(auth.require_admin)], tags=["5.0 週期班表"])
@@ -239,12 +253,12 @@ def approve_plan(plan_id: int):
 
 @app.get("/api/plans/{plan_id}/timetable", tags=["5.0 週期班表"])
 def timetable(plan_id: int, day_type: str = DAY_TYPE):
-    return run(schedule.timetable, plan_id, day_type)
+    return run_ro(schedule.timetable, plan_id, day_type)
 
 
 @app.get("/api/plans/{plan_id}/timetable.csv", tags=["5.0 週期班表"])
 def timetable_csv(plan_id: int, day_type: str = DAY_TYPE):
-    text = run(schedule.timetable_csv, plan_id, day_type)
+    text = run_ro(schedule.timetable_csv, plan_id, day_type)
     return Response(text, media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition": f'attachment; filename="timetable_{plan_id}_{day_type}.csv"'})
 

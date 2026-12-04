@@ -15,9 +15,13 @@ const TABS = [
 const PWD_KEY = "bus_schedule_admin_pwd";
 const app = document.getElementById("app");
 const ui = {};            // 每條路線的畫面狀態：選的站、日期類型、方案
+const routeCache = {};    // 快取路線基本資料，切換分頁免重抓
 let charts = [];          // 目前畫面上的圖表，換頁時釋放
 let liveTimer = null;     // 即時車輛監看定時器，離開分頁時清除
 let authState = { protected: false, unlocked: true };
+let authChecked = false;
+let navSeq = 0;           // 每次換頁遞增序號，防止慢速舊請求覆蓋新畫面
+let navAbort = null;      // 換頁時自動取消上一頁尚未完成的 GET 請求
 
 // ---------- 小工具 ----------
 
@@ -75,13 +79,20 @@ function setSavedPwd(v) {
 }
 
 async function api(path, opts = {}) {
+  const method = (opts.method || "GET").toUpperCase();
   const headers = { ...(opts.headers || {}) };
   const pwd = getSavedPwd();
   if (pwd && !headers["X-Admin-Password"]) headers["X-Admin-Password"] = pwd;
+  const signal = opts.signal !== undefined ? opts.signal : (method === "GET" && navAbort ? navAbort.signal : undefined);
   let res;
   try {
-    res = await fetch(path, { ...opts, headers });
-  } catch {
+    res = await fetch(path, { ...opts, method, headers, signal });
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      const ab = new Error("aborted");
+      ab.aborted = true;
+      throw ab;
+    }
     throw new Error("連不上伺服器，請確認網路或伺服器狀態");
   }
   const type = res.headers.get("content-type") || "";
@@ -117,13 +128,22 @@ function updateAuthButton() {
   btn.textContent = authState.unlocked ? "🔓 管理已解鎖" : "🔒 管理解鎖";
 }
 
-async function refreshAuth() {
+async function refreshAuth(force = false) {
+  if (authChecked && !force) return;
   try {
-    authState = await api("/api/auth/status");
+    authState = await api("/api/auth/status", { signal: null });
+    authChecked = true;
   } catch {
     authState = { protected: false, unlocked: true };
   }
   updateAuthButton();
+}
+
+async function getRouteCached(routeId, force = false) {
+  if (!force && routeCache[routeId]) return routeCache[routeId];
+  const r = await api(`/api/routes/${encodeURIComponent(routeId)}`);
+  routeCache[routeId] = r;
+  return r;
 }
 
 let unlockResolver = null;
@@ -259,20 +279,36 @@ function onSeg(root, name, fn) {
 // ---------- 路由 ----------
 
 async function render() {
+  const seq = ++navSeq;
+  if (navAbort) navAbort.abort();
+  navAbort = new AbortController();
   disposeCharts();
   clearLiveTimer();
   const parts = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
   document.getElementById("nav-routes").classList.toggle("active", parts.length === 0);
-  app.replaceChildren(h(`<p class="muted">載入中…</p>`));
+
+  // 同路線切換分頁且已有快取時，保留標題列只將內容區顯示載入中，畫面不閃爍
+  const existingBody = parts[0] === "route" && parts[1] && routeCache[decodeURIComponent(parts[1])]
+    ? document.getElementById("tab-body")
+    : null;
+  if (!existingBody) app.replaceChildren(h(`<p class="muted">載入中…</p>`));
+
   try {
-    await refreshAuth();
-    if (parts[0] === "new") await renderNew();
-    else if (parts[0] === "route" && parts[1]) await renderRoute(decodeURIComponent(parts[1]), parts[2] || "data");
-    else await renderList();
+    const authP = refreshAuth();
+    if (parts[0] === "new") {
+      await authP;
+      if (seq !== navSeq) return;
+      await renderNew(seq);
+    } else if (parts[0] === "route" && parts[1]) {
+      await renderRoute(decodeURIComponent(parts[1]), parts[2] || "data", seq);
+    } else {
+      await renderList(seq);
+    }
   } catch (err) {
+    if (err?.aborted || seq !== navSeq) return;
     app.replaceChildren(h(`<div class="card"><h2>無法顯示這個畫面</h2><div class="msg bad" style="white-space:pre-line">${esc(err.message)}</div><a class="btn" href="#/">回路線列表</a></div>`));
   }
-  window.scrollTo(0, 0);
+  if (seq === navSeq && !existingBody) window.scrollTo(0, 0);
 }
 window.addEventListener("hashchange", render);
 
@@ -287,8 +323,9 @@ const STATE_VIEW = {
   stopped: ["muted", "未啟動"],
 };
 
-async function renderList() {
+async function renderList(seq) {
   const [routes, col] = await Promise.all([api("/api/routes"), api("/api/collector/status")]);
+  if (seq !== navSeq) return;
   const [stCls, stText] = STATE_VIEW[col.state] || ["muted", col.state];
 
   const collectorBar = `
@@ -382,6 +419,7 @@ async function loadDemo(btn) {
   btn.textContent = "載入中…";
   try {
     const res = await api("/api/demo/load", { method: "POST" });
+    for (const r of res) delete routeCache[r.route_id];
     toast(`已載入 ${res.map((r) => r.route_id).join("、")} 的範例資料`);
     render();
   } catch (err) {
@@ -590,6 +628,7 @@ async function renderNew() {
     }
     try {
       await postJSON("/api/routes", body);
+      delete routeCache[body.route_id];
       toast(`已建立路線 ${body.route_id}`);
       location.hash = `#/route/${encodeURIComponent(body.route_id)}/data`;
     } catch (err) {
@@ -624,11 +663,12 @@ let activeParamsRouteId = null;
     const body = Object.fromEntries(PARAM_FORM.map(([k]) => [k, Number(document.getElementById(`ep-${k}`).value)]));
     submitBtn.disabled = true;
     try {
-      await api(`/api/routes/${encodeURIComponent(activeParamsRouteId)}/params`, {
+      const updated = await api(`/api/routes/${encodeURIComponent(activeParamsRouteId)}/params`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
+      routeCache[activeParamsRouteId] = updated;
       dlg.close();
       toast("已更新營運參數");
       render();
@@ -650,12 +690,35 @@ function openParamsDialog(route) {
   if (!dlg.open) dlg.showModal();
 }
 
-async function renderRoute(routeId, tab) {
+async function renderRoute(routeId, tab, seq) {
   if (!TABS.some((t) => t.key === tab)) tab = "data";
-  const route = await api(`/api/routes/${encodeURIComponent(routeId)}`);
+  const rid = encodeURIComponent(routeId);
+  const prevSt = ui[routeId];
+
+  // 首次點入路線時，將「路線基本資料」與「該分頁首屏資料」並行發出，省下一整輪網路等待
+  let prefetched = null;
+  if (!routeCache[routeId]) {
+    if (tab === "data") {
+      prefetched = Promise.all([api(`/api/routes/${rid}/records/summary`), api(`/api/routes/${rid}/live`)]);
+    } else if (tab === "forecast") {
+      prefetched = api(`/api/routes/${rid}/forecast?stop_seq=${prevSt?.stop || 1}&day_type=${prevSt?.dayType || "weekday"}`);
+    } else if (tab === "interval") {
+      const rf = prevSt?.refDate ? `&ref_date=${encodeURIComponent(prevSt.refDate)}` : "";
+      prefetched = api(`/api/routes/${rid}/interval?day_type=${prevSt?.dayType || "weekday"}${rf}`);
+    } else if (tab === "overview") {
+      prefetched = api(`/api/routes/${rid}/overview?day_type=${prevSt?.dayType || "weekday"}`);
+    } else if (tab === "schedule") {
+      prefetched = api(`/api/routes/${rid}/plans`);
+    }
+  }
+
+  const route = await getRouteCached(routeId);
+  if (seq !== navSeq) return;
+
   const st = (ui[routeId] ||= {
     stop: 1,
     dayType: "weekday",
+    refDate: "",
     showOnboard: Boolean(route.collector),
     onboardTouched: false,
     planId: null,
@@ -687,7 +750,7 @@ async function renderRoute(routeId, tab) {
     <nav class="tabs" role="tablist">
       ${TABS.map((t) => `<a class="tab" role="tab" href="#/route/${encodeURIComponent(routeId)}/${t.key}" aria-selected="${t.key === tab}"><small>${t.no}</small>${t.label}</a>`).join("")}
     </nav>
-    <section id="tab-body" style="display:flex;flex-direction:column;gap:16px"></section>
+    <section id="tab-body" style="display:flex;flex-direction:column;gap:16px"><p class="muted">載入中…</p></section>
   `));
 
   document.getElementById("edit-params").addEventListener("click", async () => {
@@ -706,6 +769,7 @@ async function renderRoute(routeId, tab) {
     }
     try {
       await api(`/api/routes/${encodeURIComponent(routeId)}`, { method: "DELETE" });
+      delete routeCache[routeId];
       toast(`已刪除路線 ${routeId}`);
       location.hash = "#/";
     } catch (err) { toast(err.message, true); }
@@ -713,7 +777,7 @@ async function renderRoute(routeId, tab) {
 
   const body = document.getElementById("tab-body");
   const views = { data: tabData, forecast: tabForecast, interval: tabInterval, overview: tabOverview, schedule: tabSchedule };
-  await views[tab](body, route, st);
+  await views[tab](body, route, st, seq, prefetched);
 }
 
 // ---------- 2.0 資料 ----------
@@ -724,12 +788,13 @@ R001,去程,2026-11-03,T0712,2,S02,2026-11-03T07:16:30+08:00,7,2,auto`;
 
 const LEVEL_PILL = { 0: "ok", 1: "warn", 2: "bad" };
 
-async function tabData(body, route) {
+async function tabData(body, route, _st, seq, prefetched = null) {
   const rid = encodeURIComponent(route.route_id);
-  const [s, live] = await Promise.all([
+  const [s, live] = await (prefetched || Promise.all([
     api(`/api/routes/${rid}/records/summary`),
     api(`/api/routes/${rid}/live`),
-  ]);
+  ]));
+  if (seq !== navSeq || !body.isConnected) return;
   const typeRows = Object.values(s.by_day_type).map((t) =>
     `<tr><td>${t.label}</td><td class="num">${t.days}</td><td class="num">${fmt(t.avg_trips, 1)}</td><td class="num">${fmt(t.avg_boarding)}</td></tr>`).join("");
 
@@ -824,8 +889,9 @@ async function tabData(body, route) {
         e.target.disabled = true;
         try {
           const fresh = await postJSON(`/api/routes/${rid}/collector`, { enabled: !lv.enabled });
+          delete routeCache[route.route_id];
           toast(fresh.enabled ? "已恢復自動蒐集" : "已暫停自動蒐集");
-          renderLiveBox(fresh);
+          if (liveCard.isConnected) renderLiveBox(fresh);
         } catch (err) {
           toast(err.message, true);
           e.target.disabled = false;
@@ -877,7 +943,7 @@ async function tabData(body, route) {
 
 // ---------- 3.0 預測曲線 ----------
 
-async function tabForecast(body, route, st) {
+async function tabForecast(body, route, st, seq, prefetched = null) {
   const rid = encodeURIComponent(route.route_id);
   body.replaceChildren(h(`
     <div class="card">
@@ -894,25 +960,43 @@ async function tabForecast(body, route, st) {
     </div>
   `));
   const chart = makeChart(document.getElementById("fc-chart"));
+  let drawId = 0;
+  let subAbort = null;
+  let firstP = prefetched;
 
   const draw = async () => {
-    const d = await api(`/api/routes/${rid}/forecast?stop_seq=${st.stop}&day_type=${st.dayType}`);
+    const myId = ++drawId;
+    const p = firstP;
+    firstP = null;
+    if (!p) {
+      if (subAbort) subAbort.abort();
+      subAbort = new AbortController();
+    }
+    const d = await (p || api(`/api/routes/${rid}/forecast?stop_seq=${st.stop}&day_type=${st.dayType}`, { signal: subAbort.signal }));
+    if (seq !== navSeq || myId !== drawId || !body.isConnected) return;
+
+    const chkEl = body.querySelector("#show-onboard");
     if (d.is_net_flow && !st.onboardTouched && !st.showOnboard) {
       st.showOnboard = true;
-      document.getElementById("show-onboard").checked = true;
+      if (chkEl) chkEl.checked = true;
     }
     const bLabel = d.is_net_flow ? "預測淨上車" : "預測上車";
     const aLabel = d.is_net_flow ? "預測淨下車" : "預測下車";
     const actLabel = d.is_net_flow ? "過去實際淨上車" : "過去實際上車";
 
-    document.getElementById("fc-hint").textContent =
-      "預測方法：同一日期類型、同一時段，取最近的資料（平日 20 天、週六日各 6 天）做加權平均（越近權重越高），再加上線性趨勢，兩者各占一半。" +
-      (d.is_net_flow ? "此路線資料來自車上即時人數（RemainingNum），「離站時車上人數」為實際觀測值，上下車為相鄰站人數差換算之淨值。" : "淡色帶是約 80% 的預測區間，灰點是過去每天的實際上車人數。");
+    const hintEl = body.querySelector("#fc-hint");
+    if (hintEl) {
+      hintEl.textContent =
+        "預測方法：同一日期類型、同一時段，取最近的資料（平日 20 天、週六日各 6 天）做加權平均（越近權重越高），再加上線性趨勢，兩者各占一半。" +
+        (d.is_net_flow ? "此路線資料來自車上即時人數（RemainingNum），「離站時車上人數」為實際觀測值，上下車為相鄰站人數差換算之淨值。" : "淡色帶是約 80% 的預測區間，灰點是過去每天的實際上車人數。");
+    }
 
-    const note = document.getElementById("fc-note");
-    note.replaceChildren(h(d.dates_used.length
-      ? `<p class="muted">${esc(d.stop_name)}｜${d.day_type_label}｜使用 ${d.dates_used.length} 天資料（${d.dates_used[0]} ～ ${d.dates_used.at(-1)}）｜單位：每 30 分鐘人數</p>`
-      : `<div class="msg warn">這條路線還沒有${d.day_type_label}的完跑資料，預測值暫時為 0。請等待自動蒐集完跑入庫，或到「資料」分頁上傳。</div>`));
+    const note = body.querySelector("#fc-note");
+    if (note) {
+      note.replaceChildren(h(d.dates_used.length
+        ? `<p class="muted">${esc(d.stop_name)}｜${d.day_type_label}｜使用 ${d.dates_used.length} 天資料（${d.dates_used[0]} ～ ${d.dates_used.at(-1)}）｜單位：每 30 分鐘人數</p>`
+        : `<div class="msg warn">這條路線還沒有${d.day_type_label}的完跑資料，預測值暫時為 0。請等待自動蒐集完跑入庫，或到「資料」分頁上傳。</div>`));
+    }
     if (!chart) return;
     const accent = css("--accent"), navy = css("--navy"), muted = css("--muted"), ok = css("--ok");
     const band = d.boarding_hi.map((v, i) => +(v - d.boarding_lo[i]).toFixed(2));
@@ -942,16 +1026,17 @@ async function tabForecast(body, route, st) {
     }, true);
   };
 
-  document.getElementById("stop-sel").addEventListener("change", (e) => { st.stop = Number(e.target.value); draw().catch((err) => toast(err.message, true)); });
-  document.getElementById("show-onboard").addEventListener("change", (e) => {
+  const safeDraw = () => draw().catch((err) => { if (!err?.aborted) toast(err.message, true); });
+  body.querySelector("#stop-sel").addEventListener("change", (e) => { st.stop = Number(e.target.value); safeDraw(); });
+  body.querySelector("#show-onboard").addEventListener("change", (e) => {
     st.onboardTouched = true;
     st.showOnboard = e.target.checked;
-    draw().catch((err) => toast(err.message, true));
+    safeDraw();
   });
   onSeg(body, "day", (v) => {
     st.dayType = v;
     body.querySelectorAll('[data-seg="day"] button').forEach((b) => b.setAttribute("aria-pressed", b.dataset.value === v));
-    draw().catch((err) => toast(err.message, true));
+    safeDraw();
   });
   await draw();
 }
@@ -962,47 +1047,95 @@ const GRID_X = { left: 64, right: 28 };   // 排班對照頁的每張圖用同�
 
 /* 排班區間圖（「排班區間」與「排班對照」兩個分頁共用） */
 function intervalOption(d, { compact = false } = {}) {
-  const accent = css("--accent"), navy = css("--navy"), bad = css("--bad");
+  const accent = css("--accent"), navy = css("--navy"), bad = css("--bad"), ok = css("--ok");
   const labels = d.slots.map((s) => s.label);
-  const yMax = d.params.max_headway_minutes + 5;
+  const maxAct = Math.max(0, ...d.slots.map((s) => s.actual_headway || 0));
+  const yMax = Math.max(d.params.max_headway_minutes + 5, Math.min(90, Math.ceil(maxAct / 5) * 5 + 5));
+  const hasActual = d.slots.some((s) => s.actual_headway != null);
+  const actName = d.ref_date ? `現行班距（${d.ref_date}）` : "現行平均班距";
+  const legendItems = ["可行班距區間", "最短班距（車輛限制）", "推薦班距"];
+  if (hasActual) legendItems.push(actName);
+  legendItems.push("車輛不足");
+
+  const series = [
+    // 車輛不足的時段：整欄塗紅
+    { name: "車輛不足", type: "bar", data: d.slots.map((s) => (s.feasible ? null : yMax)), barWidth: "100%", itemStyle: { color: bad, opacity: 0.14 }, silent: true, tooltip: { show: false } },
+    { name: "_base", type: "line", stack: "iv", data: d.slots.map((s) => (s.feasible ? s.min_headway : null)), symbol: "none", lineStyle: { opacity: 0 }, silent: true },
+    { name: "可行班距區間", type: "line", stack: "iv", data: d.slots.map((s) => (s.feasible ? +(s.max_headway - s.min_headway).toFixed(1) : null)), symbol: "none", lineStyle: { opacity: 0 }, areaStyle: { color: accent, opacity: 0.2 }, itemStyle: { color: accent }, silent: true },
+    { name: "最短班距（車輛限制）", type: "line", data: d.slots.map((s) => s.min_headway), symbol: "none", lineStyle: { type: "dashed", width: 2, color: navy }, itemStyle: { color: navy } },
+    { name: "推薦班距", type: "line", step: "middle", data: d.slots.map((s) => s.recommended), symbol: "none", lineStyle: { width: 3, color: accent }, itemStyle: { color: accent } },
+    { name: "_need", type: "scatter", data: d.slots.map((s, i) => (s.feasible ? null : [i, s.max_headway])), symbolSize: 8, itemStyle: { color: bad }, tooltip: { show: false } },
+  ];
+  if (hasActual) {
+    series.push({
+      name: actName,
+      type: "line",
+      data: d.slots.map((s) => s.actual_headway),
+      connectNulls: false,
+      symbol: "circle",
+      symbolSize: 5,
+      lineStyle: { width: 2, type: "dashed", color: ok },
+      itemStyle: { color: ok },
+    });
+  }
+
   return {
     ...chartBase(),
     grid: compact ? { ...GRID_X, top: 52, bottom: 24 } : chartBase().grid,
-    legend: { ...chartBase().legend, data: ["可行班距區間", "最短班距（車輛限制）", "推薦班距", "車輛不足"] },
+    legend: { ...chartBase().legend, data: legendItems },
     tooltip: {
       ...chartBase().tooltip,
       formatter: (ps) => {
         const s = d.slots[ps[0].dataIndex];
-        return `<b>${s.label}</b>｜${s.feasible ? "可行" : "車輛不足"}<br>尖峰載客：${fmt(s.peak_load_per_hour)} 人/時（${esc(s.peak_stop_name)}）<br>可行區間：${fmt(s.min_headway, 1)}～${fmt(s.max_headway, 1)} 分<br>推薦班距：<b>${s.recommended} 分</b>（每小時 ${fmt(s.trips_per_hour, 1)} 班）`;
+        const actLine = s.actual_headway != null
+          ? `<br>${esc(actName)}：<b>${fmt(s.actual_headway, 1)} 分</b>（每小時 ${fmt(s.actual_trips_per_hour, 1)} 班）`
+          : "";
+        return `<b>${s.label}</b>｜${s.feasible ? "可行" : "車輛不足"}<br>尖峰載客：${fmt(s.peak_load_per_hour)} 人/時（${esc(s.peak_stop_name)}）<br>可行區間：${fmt(s.min_headway, 1)}～${fmt(s.max_headway, 1)} 分${actLine}<br>推薦班距：<b>${s.recommended} 分</b>（每小時 ${fmt(s.trips_per_hour, 1)} 班）`;
       },
     },
     xAxis: axisStyle({ type: "category", data: labels, boundaryGap: true, splitLine: { show: false },
       ...(compact ? { axisLabel: { show: false }, axisTick: { show: false } } : { name: "時段", nameLocation: "middle", nameGap: 32 }) }),
     yAxis: axisStyle({ type: "value", name: "班距（分鐘）", min: 0, max: yMax }),
-    series: [
-      // 車輛不足的時段：整欄塗紅
-      { name: "車輛不足", type: "bar", data: d.slots.map((s) => (s.feasible ? null : yMax)), barWidth: "100%", itemStyle: { color: bad, opacity: 0.14 }, silent: true, tooltip: { show: false } },
-      { name: "_base", type: "line", stack: "iv", data: d.slots.map((s) => (s.feasible ? s.min_headway : null)), symbol: "none", lineStyle: { opacity: 0 }, silent: true },
-      { name: "可行班距區間", type: "line", stack: "iv", data: d.slots.map((s) => (s.feasible ? +(s.max_headway - s.min_headway).toFixed(1) : null)), symbol: "none", lineStyle: { opacity: 0 }, areaStyle: { color: accent, opacity: 0.2 }, itemStyle: { color: accent }, silent: true },
-      { name: "最短班距（車輛限制）", type: "line", data: d.slots.map((s) => s.min_headway), symbol: "none", lineStyle: { type: "dashed", width: 2, color: navy }, itemStyle: { color: navy } },
-      { name: "推薦班距", type: "line", step: "middle", data: d.slots.map((s) => s.recommended), symbol: "none", lineStyle: { width: 3, color: accent }, itemStyle: { color: accent } },
-      { name: "_need", type: "scatter", data: d.slots.map((s, i) => (s.feasible ? null : [i, s.max_headway])), symbolSize: 8, itemStyle: { color: bad }, tooltip: { show: false } },
-    ],
+    series,
   };
 }
 
-async function tabInterval(body, route, st) {
+function renderSimpleTimetable(byHour) {
+  if (!byHour || !byHour.length) {
+    return `<div class="empty muted" style="padding:24px 12px">尚無發車紀錄</div>`;
+  }
+  const rows = byHour.map((r) =>
+    `<div class="hr"><div class="h">${esc(r.hour)}</div><div class="m">${r.minutes.map((x) =>
+      x.inferred ? `<span class="inf" title="半途收錄反推之起站發車時刻">${esc(x.m)}*</span>` : `<span>${esc(x.m)}</span>`
+    ).join("")}</div></div>`
+  ).join("");
+  return `<div class="table-wrap timetable">${rows}</div>`;
+}
+
+async function tabInterval(body, route, st, seq, prefetched = null) {
   const rid = encodeURIComponent(route.route_id);
   body.replaceChildren(h(`
     <div class="card">
       <div class="spread">
-        <div class="field">日期類型${segHTML("day", DAY_TYPES, st.dayType)}</div>
+        <div class="row">
+          <div class="field">日期類型${segHTML("day", DAY_TYPES, st.dayType)}</div>
+          <label class="field">現行班表對照
+            <select id="iv-ref-date"><option value="">時段內平均</option></select>
+          </label>
+        </div>
         <button class="btn btn-primary" id="save-plan" type="button">存成排班方案（平日＋週六＋週日）</button>
       </div>
       <div id="iv-note"></div>
       <div class="grid-3" id="iv-stats"></div>
       <div class="chart" id="iv-chart"></div>
-      <p class="hint">班距越高，代表隔越久才一班。淡色帶是可行的班距範圍：下緣由車輛數決定（班距再短，車子調度不過來），上緣由預測載客量決定（班距再長就會超過目標滿載率），且不超過最長班距。紅色時段代表車輛不足。</p>
+      <p class="hint">班距越高，代表隔越久才一班。橘色實線是系統推薦班距，綠色虛線是從現有資料算出的現行班距；淡色帶為可行班距範圍，紅色時段代表車輛不足。</p>
+    </div>
+    <div class="card" id="iv-tt-card">
+      <div class="spread">
+        <h2>現行班表 vs 系統推薦班表</h2>
+        <span class="hint">${esc(route.stops[0].stop_name)} 發車時刻（小時｜分鐘）</span>
+      </div>
+      <div class="grid-2" id="iv-tt-compare"></div>
     </div>
     <div class="card">
       <div class="spread"><h2>各時段計算結果</h2><span class="hint">尖峰載客量取預測區間上緣，比較保守</span></div>
@@ -1020,18 +1153,82 @@ async function tabInterval(body, route, st) {
     </details>
   `));
   const chart = makeChart(document.getElementById("iv-chart"));
+  const refSel = body.querySelector("#iv-ref-date");
+  let drawId = 0;
+  let subAbort = null;
+  let firstP = prefetched;
 
   const draw = async () => {
-    const d = await api(`/api/routes/${rid}/interval?day_type=${st.dayType}`);
+    const myId = ++drawId;
+    const p = firstP;
+    firstP = null;
+    if (!p) {
+      if (subAbort) subAbort.abort();
+      subAbort = new AbortController();
+    }
+    const rf = st.refDate ? `&ref_date=${encodeURIComponent(st.refDate)}` : "";
+    const d = await (p || api(`/api/routes/${rid}/interval?day_type=${st.dayType}${rf}`, { signal: subAbort.signal }));
+    if (seq !== navSeq || myId !== drawId || !body.isConnected) return;
+
+    // 同步校正下拉選單日期清單
+    st.refDate = d.ref_date || "";
+    if (refSel) {
+      const avgText = d.dates_used.length ? `時段內平均（最近 ${d.dates_used.length} 天）` : "時段內平均";
+      const opts = [`<option value="">${esc(avgText)}</option>`]
+        .concat((d.available_dates || []).map((x) =>
+          `<option value="${esc(x.date)}" ${x.date === st.refDate ? "selected" : ""}>${esc(x.date)}（實測 ${x.trips} 班）</option>`
+        ));
+      refSel.replaceChildren(h(opts.join("")));
+      refSel.value = st.refDate;
+      refSel.disabled = !(d.available_dates && d.available_dates.length);
+    }
+
     const sm = d.summary;
-    document.getElementById("cycle").textContent = d.cycle_minutes;
-    document.getElementById("iv-note").replaceChildren(h(d.has_data
-      ? `<p class="muted">${d.day_type_label}｜使用 ${d.dates_used.length} 天資料（${d.dates_used[0]} ～ ${d.dates_used.at(-1)}）</p>`
-      : `<div class="msg warn">沒有${d.day_type_label}的資料，所以全天都只套用最長班距 ${d.params.max_headway_minutes} 分鐘。</div>`));
-    document.getElementById("iv-stats").replaceChildren(h(`
-      <div class="stat"><b>${sm.recommended_trips_per_day} 班</b><span>推薦每日班次（現行平均 ${sm.current_trips_per_day ?? "—"} 班）</span></div>
-      <div class="stat ${sm.infeasible_slots ? "bad" : ""}"><b>${sm.infeasible_slots} 個時段</b><span>車輛不足</span></div>
-      <div class="stat ${sm.max_extra_vehicles ? "bad" : ""}"><b>${sm.max_extra_vehicles ? "＋" + sm.max_extra_vehicles + " 輛" : "不用加車"}</b><span>尖峰最多需增加車輛</span></div>`));
+    const cycleEl = body.querySelector("#cycle");
+    if (cycleEl) cycleEl.textContent = d.cycle_minutes;
+    const noteEl = body.querySelector("#iv-note");
+    if (noteEl) {
+      noteEl.replaceChildren(h(d.has_data
+        ? `<p class="muted">${d.day_type_label}｜預測使用 ${d.dates_used.length} 天資料（${d.dates_used[0]} ～ ${d.dates_used.at(-1)}）｜現行班距對照：<b>${esc(d.ref_date ? `${d.ref_date} 單日實際` : "同類型日各時段平均")}</b></p>`
+        : `<div class="msg warn">沒有${d.day_type_label}的資料，所以全天都只套用最長班距 ${d.params.max_headway_minutes} 分鐘。</div>`));
+    }
+    const statsEl = body.querySelector("#iv-stats");
+    if (statsEl) {
+      statsEl.replaceChildren(h(`
+        <div class="stat"><b>${sm.recommended_trips_per_day} 班</b><span>推薦每日班次（現行平均 ${sm.current_trips_per_day ?? "—"} 班）</span></div>
+        <div class="stat ${sm.infeasible_slots ? "bad" : ""}"><b>${sm.infeasible_slots} 個時段</b><span>車輛不足</span></div>
+        <div class="stat ${sm.max_extra_vehicles ? "bad" : ""}"><b>${sm.max_extra_vehicles ? "＋" + sm.max_extra_vehicles + " 輛" : "不用加車"}</b><span>尖峰最多需增加車輛</span></div>`));
+    }
+
+    // 現行班表 vs 推薦班表並排對照
+    const ttEl = body.querySelector("#iv-tt-compare");
+    if (ttEl) {
+      const actTT = d.actual_timetable;
+      const recTT = d.recommended_timetable;
+      ttEl.replaceChildren(h(`
+        <div style="display:flex;flex-direction:column;gap:8px;min-width:0">
+          <div class="spread">
+            <b style="color:var(--ok)">${esc(actTT.label)}</b>
+            <span class="pill muted">共 ${actTT.trip_count} 班</span>
+          </div>
+          ${renderSimpleTimetable(actTT.by_hour)}
+          ${actTT.mode === "avg" && actTT.trip_count
+            ? `<p class="hint">依各時段實際觀測到的平均班距排出之代表性班表（未蒐集時段自動略過）。</p>`
+            : ""}
+          ${actTT.has_inferred
+            ? `<p class="hint">標示 * 的時刻為半途開始追蹤之班次，依平均站間時間反推回起站的發車時刻。</p>`
+            : ""}
+        </div>
+        <div style="display:flex;flex-direction:column;gap:8px;min-width:0">
+          <div class="spread">
+            <b style="color:var(--accent)">系統推薦${esc(d.day_type_label)}班表</b>
+            <span class="pill ok">共 ${recTT.trip_count} 班</span>
+          </div>
+          ${renderSimpleTimetable(recTT.by_hour)}
+          <p class="hint">依上方各時段「推薦班距」自動排出的循環發車時刻，滿意可按右上角存成方案。</p>
+        </div>
+      `));
+    }
 
     const rows = d.slots.map((s) => `
       <tr class="${s.feasible ? "" : "is-bad"}">
@@ -1040,23 +1237,32 @@ async function tabInterval(body, route, st) {
         <td>${esc(s.peak_stop_name)}</td>
         <td class="num">${fmt(s.min_headway, 1)}</td>
         <td class="num">${fmt(s.max_headway, 1)}</td>
+        <td class="num">${s.actual_headway != null ? fmt(s.actual_headway, 1) : "—"}</td>
         <td class="num"><b>${s.recommended}</b></td>
         <td class="num">${fmt(s.trips_per_hour, 1)}</td>
         <td class="num">${Math.round(s.expected_load_factor * 100)}%</td>
         <td>${s.feasible ? `<span class="pill ok">可行</span>` : `<span class="pill bad">車輛不足，需＋${s.extra_vehicles} 輛</span>`}</td>
       </tr>`).join("");
-    document.getElementById("iv-table").replaceChildren(h(`<table>
-      <tr><th>時段</th><th class="num">尖峰載客（人/時）</th><th>最擠的站</th><th class="num">最短班距</th><th class="num">最長班距</th><th class="num">推薦班距</th><th class="num">每小時班次</th><th class="num">預估滿載率</th><th>狀態</th></tr>${rows}</table>`));
+    const tblEl = body.querySelector("#iv-table");
+    if (tblEl) {
+      tblEl.replaceChildren(h(`<table>
+        <tr><th>時段</th><th class="num">尖峰載客（人/時）</th><th>最擠的站</th><th class="num">最短班距</th><th class="num">最長班距</th><th class="num">現行班距</th><th class="num">推薦班距</th><th class="num">推薦班次/時</th><th class="num">預估滿載率</th><th>狀態</th></tr>${rows}</table>`));
+    }
 
     if (chart) chart.setOption(intervalOption(d), true);
   };
 
   onSeg(body, "day", (v) => {
     st.dayType = v;
+    st.refDate = "";
     body.querySelectorAll('[data-seg="day"] button').forEach((b) => b.setAttribute("aria-pressed", b.dataset.value === v));
-    draw().catch((err) => toast(err.message, true));
+    draw().catch((err) => { if (!err?.aborted) toast(err.message, true); });
   });
-  document.getElementById("save-plan").addEventListener("click", async (e) => {
+  refSel.addEventListener("change", () => {
+    st.refDate = refSel.value;
+    draw().catch((err) => { if (!err?.aborted) toast(err.message, true); });
+  });
+  body.querySelector("#save-plan").addEventListener("click", async (e) => {
     if (!(await ensureAdmin())) return;
     e.target.disabled = true;
     try {
@@ -1074,7 +1280,7 @@ async function tabInterval(body, route, st) {
 
 // ---------- 排班對照：上面排班區間，下面每一站的預測曲線 ----------
 
-async function tabOverview(body, route, st) {
+async function tabOverview(body, route, st, seq, prefetched = null) {
   const rid = encodeURIComponent(route.route_id);
   body.replaceChildren(h(`
     <div class="card">
@@ -1106,14 +1312,31 @@ async function tabOverview(body, route, st) {
     </div>
   `));
 
-  const draw = async () => {
-    disposeCharts();
-    const { interval: d, curves } = await api(`/api/routes/${rid}/overview?day_type=${st.dayType}`);
-    document.getElementById("ov-note").replaceChildren(h(d.has_data
-      ? `<p class="muted">${d.day_type_label}｜使用 ${d.dates_used.length} 天資料｜推薦每日 ${d.summary.recommended_trips_per_day} 班（現行平均 ${d.summary.current_trips_per_day ?? "—"} 班）${d.summary.infeasible_slots ? `｜<span style="color:var(--bad)">${d.summary.infeasible_slots} 個時段車輛不足</span>` : ""}</p>`
-      : `<div class="msg warn">沒有${d.day_type_label}的資料，請先到「資料」分頁上傳或等待自動蒐集入庫。</div>`));
+  let drawId = 0;
+  let subAbort = null;
+  let firstP = prefetched;
 
-    const stopsEl = document.getElementById("ov-stops");
+  const draw = async () => {
+    const myId = ++drawId;
+    const p = firstP;
+    firstP = null;
+    if (!p) {
+      if (subAbort) subAbort.abort();
+      subAbort = new AbortController();
+    }
+    const { interval: d, curves } = await (p || api(`/api/routes/${rid}/overview?day_type=${st.dayType}`, { signal: subAbort.signal }));
+    if (seq !== navSeq || myId !== drawId || !body.isConnected) return;
+
+    disposeCharts();
+    const noteEl = body.querySelector("#ov-note");
+    if (noteEl) {
+      noteEl.replaceChildren(h(d.has_data
+        ? `<p class="muted">${d.day_type_label}｜使用 ${d.dates_used.length} 天資料｜推薦每日 ${d.summary.recommended_trips_per_day} 班（現行平均 ${d.summary.current_trips_per_day ?? "—"} 班）${d.summary.infeasible_slots ? `｜<span style="color:var(--bad)">${d.summary.infeasible_slots} 個時段車輛不足</span>` : ""}</p>`
+        : `<div class="msg warn">沒有${d.day_type_label}的資料，請先到「資料」分頁上傳或等待自動蒐集入庫。</div>`));
+    }
+
+    const stopsEl = body.querySelector("#ov-stops");
+    if (!stopsEl) return;
     stopsEl.replaceChildren(...curves.stops.map((s, i) => {
       const el = document.createElement("div");
       el.className = "chart";
@@ -1121,15 +1344,18 @@ async function tabOverview(body, route, st) {
       return el;
     }));
 
-    const top = makeChart(document.getElementById("ov-interval"));
-    if (!top) { document.getElementById("ov-freq").remove(); stopsEl.replaceChildren(); return; }
+    const topEl = body.querySelector("#ov-interval");
+    const freqEl = body.querySelector("#ov-freq");
+    if (!topEl || !freqEl) return;
+    const top = makeChart(topEl);
+    if (!top) { freqEl.remove(); stopsEl.replaceChildren(); return; }
     top.setOption(intervalOption(d, { compact: true }), true);
 
     const accent = css("--accent"), navy = css("--navy"), bad = css("--bad"), ink = css("--ink"), muted = css("--muted");
     const labels = d.slots.map((s) => s.label);
     const hiddenX = { axisLabel: { show: false }, axisTick: { show: false } };
 
-    const freq = makeChart(document.getElementById("ov-freq"));
+    const freq = makeChart(freqEl);
     freq.setOption({
       ...chartBase(),
       grid: { ...GRID_X, top: 16, bottom: 12 },
@@ -1180,7 +1406,7 @@ async function tabOverview(body, route, st) {
   onSeg(body, "day", (v) => {
     st.dayType = v;
     body.querySelectorAll('[data-seg="day"] button').forEach((b) => b.setAttribute("aria-pressed", b.dataset.value === v));
-    draw().catch((err) => toast(err.message, true));
+    draw().catch((err) => { if (!err?.aborted) toast(err.message, true); });
   });
   await draw();
 }
@@ -1189,9 +1415,10 @@ async function tabOverview(body, route, st) {
 
 const STATUS_CLASS = { "待審核": "warn", "已核定": "ok", "已被取代": "muted" };
 
-async function tabSchedule(body, route, st) {
+async function tabSchedule(body, route, st, seq, prefetched = null) {
   const rid = encodeURIComponent(route.route_id);
-  const plans = await api(`/api/routes/${rid}/plans`);
+  const plans = await (prefetched || api(`/api/routes/${rid}/plans`));
+  if (seq !== navSeq || !body.isConnected) return;
   if (!plans.length) {
     body.replaceChildren(h(`<div class="card empty"><h2>還沒有排班方案</h2>
       <p class="muted">先到「排班區間」檢查推薦班距，再按「存成排班方案」。</p>
@@ -1229,10 +1456,10 @@ async function tabSchedule(body, route, st) {
     </div>
   `));
 
-  document.getElementById("plan-list").addEventListener("click", async (e) => {
+  body.querySelector("#plan-list").addEventListener("click", async (e) => {
     const view = e.target.closest("[data-view]");
     const approve = e.target.closest("[data-approve]");
-    if (view) { st.planId = Number(view.dataset.view); tabSchedule(body, route, st); }
+    if (view) { st.planId = Number(view.dataset.view); tabSchedule(body, route, st, seq); }
     if (approve) {
       if (!(await ensureAdmin())) return;
       approve.disabled = true;
@@ -1240,33 +1467,43 @@ async function tabSchedule(body, route, st) {
         await api(`/api/plans/${approve.dataset.approve}/approve`, { method: "POST" });
         st.planId = Number(approve.dataset.approve);
         toast(`方案 #${approve.dataset.approve} 已核定`);
-        tabSchedule(body, route, st);
+        tabSchedule(body, route, st, seq);
       } catch (err) { toast(err.message, true); approve.disabled = false; }
     }
   });
 
+  let drawId = 0;
+  let subAbort = null;
   const drawTT = async () => {
-    const t = await api(`/api/plans/${st.planId}/timetable?day_type=${st.ttDay}`);
-    document.getElementById("tt-csv").href = `/api/plans/${st.planId}/timetable.csv?day_type=${st.ttDay}`;
+    const myId = ++drawId;
+    if (subAbort) subAbort.abort();
+    subAbort = new AbortController();
+    const t = await api(`/api/plans/${st.planId}/timetable?day_type=${st.ttDay}`, { signal: subAbort.signal });
+    if (seq !== navSeq || myId !== drawId || !body.isConnected) return;
+    const csvEl = body.querySelector("#tt-csv");
+    if (csvEl) csvEl.href = `/api/plans/${st.planId}/timetable.csv?day_type=${st.ttDay}`;
     const hours = t.by_hour.map((r) => `<div class="hr"><div class="h">${r.hour}</div><div class="m">${r.minutes.map((m) => `<span>${m}</span>`).join("")}</div></div>`).join("");
     const trips = t.trips.map((row, i) => `<tr><td class="num">${i + 1}</td>${row.map((x) => `<td class="num">${x}</td>`).join("")}</tr>`).join("");
-    document.getElementById("tt-body").replaceChildren(h(`
-      <div class="spread">
-        <div><h2>方案 #${t.plan_id}｜${t.day_type_label}班表</h2>
-          <p class="muted">${esc(t.first_stop)} 發車，往 ${esc(t.last_stop)}｜共 ${t.trip_count} 班｜<span class="pill ${STATUS_CLASS[t.status] || "muted"}">${esc(t.status)}</span></p></div>
-      </div>
-      <div class="table-wrap timetable">${hours}</div>
-      <details><summary class="muted">各站預估到站時間（依單程時間平均分配）</summary>
-        <div class="table-wrap scroll-y" style="margin-top:10px"><table>
-          <tr><th class="num">班次</th>${t.stops.map((s) => `<th class="num">${esc(s)}</th>`).join("")}</tr>${trips}
-        </table></div>
-      </details>
-    `));
+    const ttBody = body.querySelector("#tt-body");
+    if (ttBody) {
+      ttBody.replaceChildren(h(`
+        <div class="spread">
+          <div><h2>方案 #${t.plan_id}｜${t.day_type_label}班表</h2>
+            <p class="muted">${esc(t.first_stop)} 發車，往 ${esc(t.last_stop)}｜共 ${t.trip_count} 班｜<span class="pill ${STATUS_CLASS[t.status] || "muted"}">${esc(t.status)}</span></p></div>
+        </div>
+        <div class="table-wrap timetable">${hours}</div>
+        <details><summary class="muted">各站預估到站時間（依單程時間平均分配）</summary>
+          <div class="table-wrap scroll-y" style="margin-top:10px"><table>
+            <tr><th class="num">班次</th>${t.stops.map((s) => `<th class="num">${esc(s)}</th>`).join("")}</tr>${trips}
+          </table></div>
+        </details>
+      `));
+    }
   };
   onSeg(body, "tt", (v) => {
     st.ttDay = v;
     body.querySelectorAll('[data-seg="tt"] button').forEach((b) => b.setAttribute("aria-pressed", b.dataset.value === v));
-    drawTT().catch((err) => toast(err.message, true));
+    drawTT().catch((err) => { if (!err?.aborted) toast(err.message, true); });
   });
   await drawTT();
 }
