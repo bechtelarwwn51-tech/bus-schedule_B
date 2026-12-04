@@ -313,6 +313,7 @@ CREATE TABLE IF NOT EXISTS stops (
 );
 
 -- D2 上下車紀錄
+-- quality: 1=實際觀測/匯入、2=過站不停延續（納入預測）、0=缺站未觀測（存檔留底，排除於預測外）
 CREATE TABLE IF NOT EXISTS records (
     route_id     TEXT NOT NULL REFERENCES routes(route_id) ON DELETE CASCADE,
     service_date TEXT NOT NULL,
@@ -322,8 +323,9 @@ CREATE TABLE IF NOT EXISTS records (
     arrival_time TEXT NOT NULL,      -- 一律存成 +08:00 的 ISO 時間
     boarding     INTEGER NOT NULL,
     alighting    INTEGER NOT NULL,
-    onboard      INTEGER NOT NULL,   -- 匯入時計算：離開這站時的車上人數
+    onboard      INTEGER NOT NULL,   -- 離開這站時的車上人數
     source       TEXT NOT NULL,
+    quality      INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (route_id, service_date, trip_id, stop_seq)
 );
 CREATE INDEX IF NOT EXISTS idx_records_route_date ON records(route_id, service_date);
@@ -398,5 +400,8 @@ def init_db() -> None:
     try:
         with conn:
             conn.executescript(SCHEMA)
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(records)").fetchall()}
+            if "quality" not in cols:
+                conn.execute("ALTER TABLE records ADD COLUMN quality INTEGER NOT NULL DEFAULT 1")
     finally:
         conn.close()

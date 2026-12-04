@@ -337,6 +337,9 @@ def _parse_data_time(raw: Any) -> datetime | None:
         return None
 
 
+MAX_PASS_GAP = 4             # 連續跳過不超過 4 站視為「過站不停」（quality=2）；超過視為斷訊缺站（quality=0）
+
+
 def _finalize_trip_rows(
     route_id: str,
     direction: str,
@@ -345,20 +348,17 @@ def _finalize_trip_rows(
     trip_id: str,
     stops_obs: dict[str, dict[str, Any]],
 ) -> list[tuple[int, dict[str, str]]] | None:
-    """檢查班次完整度，對過站不停做線性時間內插與人數延續，換算成淨上下車紀錄"""
+    """組裝完跑或收班班次（只要觀測滿 3 站以上即保留入庫）：
+    - quality = 1：實際觀測到站點人數
+    - quality = 2：前後短距離內皆有訊號，中間小站過站不停（延續車上人數，納入預測）
+    - quality = 0：半途才開始錄的前段、長距離斷訊或提早失聯的尾段（存檔留底，預測時排除）
+    """
     n_stops = len(stop_list)
     if n_stops < 2 or not stops_obs:
         return None
 
     obs_seqs = sorted(int(k) for k in stops_obs.keys() if 1 <= int(k) <= n_stops)
-    if not obs_seqs:
-        return None
-
-    min_obs_count = max(3, math.ceil(n_stops * 0.35))
-    max_start_seq = max(4, math.ceil(n_stops * 0.20))
-    min_end_seq = min(n_stops - 1, math.floor(n_stops * 0.78))
-
-    if len(obs_seqs) < min_obs_count or obs_seqs[0] > max_start_seq or obs_seqs[-1] < min_end_seq:
+    if len(obs_seqs) < min(3, n_stops) or obs_seqs[-1] <= obs_seqs[0]:
         return None
 
     obs_ts: dict[int, float] = {}
@@ -377,40 +377,63 @@ def _finalize_trip_rows(
 
     full_ts: dict[int, float] = {}
     full_onboard: dict[int, int] = {}
+    full_quality: dict[int, int] = {}
 
+    # 1. 第一個觀測站之前的站點：屬於半途才開始記錄的未觀測區段 -> quality = 0
     first_k = obs_seqs[0]
     for s in range(1, first_k):
         full_ts[s] = obs_ts[first_k] - (first_k - s) * avg_step_sec
-        full_onboard[s] = round(obs_onboard[first_k] * s / first_k)
+        full_onboard[s] = 0
+        full_quality[s] = 0
 
+    # 2. 觀測站與中間區段
     for idx, k in enumerate(obs_seqs):
         full_ts[k] = obs_ts[k]
-        full_onboard[k] = obs_onboard[k]
+        full_onboard[k] = 0 if k == n_stops else obs_onboard[k]
+        full_quality[k] = 1
         if idx + 1 < len(obs_seqs):
             nxt = obs_seqs[idx + 1]
+            is_short_pass = (nxt - k) <= (MAX_PASS_GAP + 1)
             for s in range(k + 1, nxt):
                 ratio = (s - k) / (nxt - k)
                 full_ts[s] = obs_ts[k] + (obs_ts[nxt] - obs_ts[k]) * ratio
-                full_onboard[s] = obs_onboard[k]
+                if is_short_pass:
+                    full_onboard[s] = obs_onboard[k]
+                    full_quality[s] = 2
+                else:
+                    full_onboard[s] = 0
+                    full_quality[s] = 0
 
+    # 3. 最後一個觀測站之後的尾段
     last_k = obs_seqs[-1]
+    near_terminal = (n_stops - last_k) <= MAX_PASS_GAP
     for s in range(last_k + 1, n_stops + 1):
         full_ts[s] = obs_ts[last_k] + (s - last_k) * avg_step_sec
-        full_onboard[s] = obs_onboard[last_k]
-
-    # 終點站全數下車歸零，消除沿途漏刷下車卡累積的殘留值
-    full_onboard[n_stops] = 0
+        if near_terminal:
+            full_onboard[s] = 0 if s == n_stops else obs_onboard[last_k]
+            full_quality[s] = 2
+        else:
+            full_onboard[s] = 0
+            full_quality[s] = 0
 
     rows: list[tuple[int, dict[str, str]]] = []
     prev_onboard = 0
     for stop in stop_list:
         seq = stop["seq"]
-        cur_onboard = max(0, int(full_onboard[seq]))
-        delta = cur_onboard - prev_onboard
-        boarding = max(0, delta)
-        alighting = max(0, -delta)
-        prev_onboard = cur_onboard
+        q = full_quality[seq]
         arr_iso = datetime.fromtimestamp(full_ts[seq], tz=TW).isoformat(timespec="seconds")
+        if q == 0:
+            boarding, alighting, cur_onboard = 0, 0, 0
+        else:
+            cur_onboard = max(0, int(full_onboard[seq]))
+            if seq == 1 or full_quality[seq - 1] > 0:
+                delta = cur_onboard - prev_onboard
+                boarding = max(0, delta)
+                alighting = max(0, -delta)
+            else:
+                # 剛從未觀測區段接上第一筆觀測：保留真實車上人數，但不把前段累積人數誤算成本站上車
+                boarding, alighting = 0, 0
+        prev_onboard = cur_onboard
         rows.append((
             seq,
             {
@@ -423,7 +446,9 @@ def _finalize_trip_rows(
                 "arrival_time": arr_iso,
                 "boarding": str(boarding),
                 "alighting": str(alighting),
+                "onboard": str(cur_onboard),
                 "source": "taipei_live",
+                "quality": str(q),
             },
         ))
     return rows

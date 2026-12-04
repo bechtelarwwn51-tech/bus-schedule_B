@@ -600,6 +600,56 @@ async function renderNew() {
 
 // ---------- 路線詳細 ----------
 
+let activeParamsRouteId = null;
+
+(function setupParamsDialog() {
+  const dlg = document.getElementById("params-dialog");
+  const form = document.getElementById("params-form");
+  const fieldsEl = document.getElementById("params-fields");
+  const errEl = document.getElementById("params-err");
+  const submitBtn = document.getElementById("params-submit");
+
+  fieldsEl.replaceChildren(h(PARAM_FORM.map(([k, label, hint, min, step]) => `
+    <label class="field">${label}
+      <input id="ep-${k}" type="number" min="${min}" step="${step}" required>
+      <span class="hint">${hint}</span>
+    </label>`).join("")));
+
+  document.getElementById("params-cancel").addEventListener("click", () => dlg.close());
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!activeParamsRouteId) return;
+    if (!(await ensureAdmin())) return;
+    const body = Object.fromEntries(PARAM_FORM.map(([k]) => [k, Number(document.getElementById(`ep-${k}`).value)]));
+    submitBtn.disabled = true;
+    try {
+      await api(`/api/routes/${encodeURIComponent(activeParamsRouteId)}/params`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      dlg.close();
+      toast("已更新營運參數");
+      render();
+    } catch (err) {
+      errEl.replaceChildren(h(`<div class="msg bad" style="white-space:pre-line">${esc(err.message)}</div>`));
+    } finally {
+      submitBtn.disabled = false;
+    }
+  });
+})();
+
+function openParamsDialog(route) {
+  activeParamsRouteId = route.route_id;
+  document.getElementById("params-err").replaceChildren();
+  for (const [k] of PARAM_FORM) {
+    document.getElementById(`ep-${k}`).value = route.params[k];
+  }
+  const dlg = document.getElementById("params-dialog");
+  if (!dlg.open) dlg.showModal();
+}
+
 async function renderRoute(routeId, tab) {
   if (!TABS.some((t) => t.key === tab)) tab = "data";
   const route = await api(`/api/routes/${encodeURIComponent(routeId)}`);
@@ -628,7 +678,10 @@ async function renderRoute(routeId, tab) {
           <span class="chip">滿載率 <b>${Math.round(p.target_load_factor * 100)}%</b></span>
           <span class="chip">最長班距 <b>${p.max_headway_minutes}</b> 分</span>
         </div>
-        <button class="btn btn-sm btn-danger" id="del-route" type="button">刪除路線</button>
+        <div class="row">
+          <button class="btn btn-sm" id="edit-params" type="button">編輯參數</button>
+          <button class="btn btn-sm btn-danger" id="del-route" type="button">刪除路線</button>
+        </div>
       </div>
     </div>
     <nav class="tabs" role="tablist">
@@ -636,6 +689,11 @@ async function renderRoute(routeId, tab) {
     </nav>
     <section id="tab-body" style="display:flex;flex-direction:column;gap:16px"></section>
   `));
+
+  document.getElementById("edit-params").addEventListener("click", async () => {
+    if (!(await ensureAdmin())) return;
+    openParamsDialog(route);
+  });
 
   const del = document.getElementById("del-route");
   del.addEventListener("click", async () => {
@@ -684,8 +742,8 @@ async function tabData(body, route) {
         ? "這條路線已開啟自動蒐集！公車跑完全程抵達終點後會自動寫入下方統計，先看看上方「即時線上車輛監看」確認追蹤進度。"
         : "這條路線還沒有資料。請在下方上傳 records.csv，或回路線列表載入範例資料。"}</div>`}
       <div class="grid-3">
-        <div class="stat"><b>${fmt(s.record_count)}</b><span>筆紀錄（每班每站一筆）</span></div>
-        <div class="stat"><b>${fmt(s.trip_count)}</b><span>個完跑班次</span></div>
+        <div class="stat"><b>${fmt(s.valid_record_count ?? s.record_count)}</b><span>筆有效紀錄${s.missing_record_count ? `（另有 ${fmt(s.missing_record_count)} 筆缺站不納入預測）` : "（每班每站一筆）"}</span></div>
+        <div class="stat"><b>${fmt(s.trip_count)}</b><span>個已收錄班次${s.partial_trip_count ? `（完整 ${fmt(s.full_trip_count)} · 區段 ${fmt(s.partial_trip_count)}）` : ""}</span></div>
         <div class="stat"><b>${s.day_count}</b><span>天｜${s.first_date ? `${s.first_date} ～ ${s.last_date}` : "—"}</span></div>
       </div>
       <div class="table-wrap"><table>
@@ -743,7 +801,7 @@ async function tabData(body, route) {
               ${busRows}
             </table>
           </div>
-          <p class="hint">說明：每台公車開到終點站（或收班折返）且涵蓋足夠站數後，系統會自動補齊過站不停站點、換算淨上下車並寫入 D2 資料庫。</p>
+          <p class="hint">說明：每台公車觀測滿 3 站以上並抵達終點（或收班折返）即會存檔入庫；半途才開始記錄或斷訊過久的站點會自動標記為「缺站」，保留紀錄但不納入預測計算。</p>
         ` : `<div class="msg muted" style="background:var(--soft)">目前這個方向暫時沒有回傳車上人數的線上車輛（若剛建立路線，幾秒後按「立即更新」即可看到）。</div>`}
       `));
 

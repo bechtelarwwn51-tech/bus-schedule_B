@@ -1,7 +1,7 @@
 """路線資料的新增、查詢、刪除（DFD 1.0 管理路線）"""
 import json
 
-from .models import Route
+from .models import Route, RouteParams
 
 PARAM_FIELDS = (
     "seat_capacity", "fleet_size", "one_way_minutes",
@@ -44,6 +44,17 @@ def delete_route(conn, route_id: str) -> None:
     cur = conn.execute("DELETE FROM routes WHERE route_id = ?", (route_id,))
     if cur.rowcount == 0:
         raise NotFound(f"找不到路線 {route_id}")
+
+
+def update_route_params(conn, route_id: str, params: RouteParams) -> dict:
+    if conn.execute("SELECT 1 FROM routes WHERE route_id = ?", (route_id,)).fetchone() is None:
+        raise NotFound(f"找不到路線 {route_id}")
+    set_sql = ", ".join(f"{f} = ?" for f in PARAM_FIELDS)
+    conn.execute(
+        f"UPDATE routes SET {set_sql} WHERE route_id = ?",
+        (*(getattr(params, f) for f in PARAM_FIELDS), route_id),
+    )
+    return get_route(conn, route_id)
 
 
 def get_route(conn, route_id: str) -> dict:

@@ -96,6 +96,20 @@ def import_rows(conn: sqlite3.Connection, route_id: str, rows: list[tuple[int, d
         source = r.get("source") or "auto"
         if source not in ("auto", "manual", "taipei_live"):
             problems.append("source 必須是 auto、manual 或 taipei_live")
+        quality = 1
+        if r.get("quality", "") != "":
+            try:
+                quality = int(r["quality"])
+                if quality not in (0, 1, 2):
+                    raise ValueError
+            except ValueError:
+                problems.append("quality 必須是 0、1 或 2")
+        explicit_onboard = None
+        if source == "taipei_live" and r.get("onboard", "") != "":
+            try:
+                explicit_onboard = _to_int(r["onboard"])
+            except ValueError:
+                problems.append("onboard 必須是 0 以上的整數")
 
         if problems:
             add_error(line, trip_label, "；".join(problems))
@@ -104,6 +118,7 @@ def import_rows(conn: sqlite3.Connection, route_id: str, rows: list[tuple[int, d
         trips[trip_key].append({
             "line": line, "seq": seq, "stop_id": r["stop_id"], "arrival": arrival,
             "boarding": boarding, "alighting": alighting, "source": source,
+            "quality": quality, "explicit_onboard": explicit_onboard,
         })
 
     # 第二關：以「一班車」為單位檢查站序、時間與車上人數
@@ -126,7 +141,10 @@ def import_rows(conn: sqlite3.Connection, route_id: str, rows: list[tuple[int, d
             continue
         onboard, rows_out, ok = 0, [], True
         for x in items:
-            onboard = onboard - x["alighting"] + x["boarding"]
+            if x["explicit_onboard"] is not None:
+                onboard = x["explicit_onboard"]
+            else:
+                onboard = onboard - x["alighting"] + x["boarding"]
             if onboard < 0:
                 add_error(x["line"], label, f"第 {x['seq']} 站下車人數大於車上人數，車上人數算出 {onboard}")
                 ok = False
@@ -134,7 +152,7 @@ def import_rows(conn: sqlite3.Connection, route_id: str, rows: list[tuple[int, d
             rows_out.append((
                 route_id, trip_key[0], trip_key[1], x["seq"], x["stop_id"],
                 x["arrival"].isoformat(timespec="seconds"),
-                x["boarding"], x["alighting"], onboard, x["source"],
+                x["boarding"], x["alighting"], onboard, x["source"], x["quality"],
             ))
         if not ok:
             bad_trips.add(trip_key)
@@ -145,7 +163,7 @@ def import_rows(conn: sqlite3.Connection, route_id: str, rows: list[tuple[int, d
     if to_insert:
         conn.executemany(
             "INSERT OR REPLACE INTO records (route_id, service_date, trip_id, stop_seq, stop_id, "
-            "arrival_time, boarding, alighting, onboard, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "arrival_time, boarding, alighting, onboard, source, quality) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             to_insert,
         )
         # 有新資料，舊的預測結果作廢
@@ -169,15 +187,26 @@ def records_summary(conn: sqlite3.Connection, route_id: str) -> dict:
     if conn.execute("SELECT 1 FROM routes WHERE route_id = ?", (route_id,)).fetchone() is None:
         raise NotFound(f"找不到路線 {route_id}")
     rows = conn.execute("""
-        SELECT service_date, COUNT(DISTINCT trip_id) AS trips, COUNT(*) AS n, SUM(boarding) AS boarding
+        SELECT service_date,
+               COUNT(DISTINCT trip_id) AS trips,
+               COUNT(*) AS n,
+               SUM(CASE WHEN quality > 0 THEN 1 ELSE 0 END) AS valid_n,
+               SUM(CASE WHEN quality = 0 THEN 1 ELSE 0 END) AS missing_n,
+               SUM(CASE WHEN quality > 0 THEN boarding ELSE 0 END) AS boarding
         FROM records WHERE route_id = ? GROUP BY service_date ORDER BY service_date
     """, (route_id,)).fetchall()
+    partial_trips = conn.execute("""
+        SELECT COUNT(*) FROM (
+            SELECT service_date, trip_id FROM records
+            WHERE route_id = ? GROUP BY service_date, trip_id HAVING MIN(quality) = 0
+        )
+    """, (route_id,)).fetchone()[0]
     by_type = {k: {"label": v, "days": 0, "avg_trips": 0, "avg_boarding": 0} for k, v in DAY_TYPES.items()}
     for r in rows:
         t = by_type[day_type_of(date.fromisoformat(r["service_date"]))]
         t["days"] += 1
         t["avg_trips"] += r["trips"]
-        t["avg_boarding"] += r["boarding"]
+        t["avg_boarding"] += (r["boarding"] or 0)
     for t in by_type.values():
         if t["days"]:
             t["avg_trips"] = round(t["avg_trips"] / t["days"], 1)
@@ -185,9 +214,14 @@ def records_summary(conn: sqlite3.Connection, route_id: str) -> dict:
     has_live = conn.execute(
         "SELECT 1 FROM records WHERE route_id = ? AND source = 'taipei_live' LIMIT 1", (route_id,)
     ).fetchone() is not None
+    total_trips = sum(r["trips"] for r in rows)
     return {
         "record_count": sum(r["n"] for r in rows),
-        "trip_count": sum(r["trips"] for r in rows),
+        "valid_record_count": sum(r["valid_n"] or 0 for r in rows),
+        "missing_record_count": sum(r["missing_n"] or 0 for r in rows),
+        "trip_count": total_trips,
+        "full_trip_count": total_trips - partial_trips,
+        "partial_trip_count": partial_trips,
         "day_count": len(rows),
         "first_date": rows[0]["service_date"] if rows else None,
         "last_date": rows[-1]["service_date"] if rows else None,

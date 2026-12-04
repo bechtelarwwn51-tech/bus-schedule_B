@@ -191,5 +191,6 @@ dialog.modal {
   background: var(--panel); color: var(--ink); max-width: 420px; width: calc(100% - 32px);
   box-shadow: 0 16px 48px rgba(0, 0, 0, .28);
 }
+dialog.modal.modal-wide { max-width: 660px; }
 dialog.modal::backdrop { background: rgba(10, 15, 28, .48); }
 .modal-box { padding: 22px; display: flex; flex-direction: column; gap: 14px; }

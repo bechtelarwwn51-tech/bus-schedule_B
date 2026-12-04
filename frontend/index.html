@@ -44,6 +44,19 @@
     </form>
   </dialog>
 
+  <dialog id="params-dialog" class="modal modal-wide">
+    <form id="params-form" method="dialog" class="modal-box" novalidate>
+      <h2>編輯營運參數</h2>
+      <p class="muted">修改後不會影響已蒐集的上下車紀錄或進行中的公車，排班區間會立即依新參數重算。</p>
+      <div class="grid-form" id="params-fields"></div>
+      <div id="params-err"></div>
+      <div class="row" style="justify-content:flex-end">
+        <button type="button" class="btn" id="params-cancel">取消</button>
+        <button type="submit" class="btn btn-primary" id="params-submit">儲存參數</button>
+      </div>
+    </form>
+  </dialog>
+
   <div id="toast" class="toast" role="status" hidden></div>
   <script src="/app.js"></script>
 </body>

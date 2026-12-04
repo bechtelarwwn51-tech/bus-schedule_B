@@ -21,9 +21,13 @@ Z80 = 1.28   # 約 80% 預測區間
 
 _SLOT_SQL = f"""
     SELECT service_date, stop_seq, (m - {DAY_START}) / {SLOT_MIN} AS slot,
-           SUM(boarding) AS boarding, SUM(alighting) AS alighting, SUM(onboard) AS onboard
+           SUM(CASE WHEN quality > 0 THEN 1 ELSE 0 END) AS valid_n,
+           SUM(CASE WHEN quality = 0 THEN 1 ELSE 0 END) AS missing_n,
+           SUM(CASE WHEN quality > 0 THEN boarding ELSE 0 END) AS boarding,
+           SUM(CASE WHEN quality > 0 THEN alighting ELSE 0 END) AS alighting,
+           SUM(CASE WHEN quality > 0 THEN onboard ELSE 0 END) AS onboard
     FROM (
-        SELECT service_date, stop_seq, boarding, alighting, onboard,
+        SELECT service_date, stop_seq, boarding, alighting, onboard, quality,
                CAST(substr(arrival_time, 12, 2) AS INTEGER) * 60
              + CAST(substr(arrival_time, 15, 2) AS INTEGER) AS m
         FROM records WHERE route_id = ? {{extra}}
@@ -31,6 +35,50 @@ _SLOT_SQL = f"""
     WHERE m >= {DAY_START} AND m < {DAY_END}
     GROUP BY service_date, stop_seq, slot
 """
+
+
+def _date_windows(conn, route_id: str, dates: list[str]) -> dict[str, tuple[int, int]]:
+    """回傳每一天的有效觀測時段範圍 [min_slot, max_slot]：
+    - 一般完整匯入日（CSV / 範例）：全天 (0, SLOT_COUNT - 1)
+    - 即時蒐集日（半天剛開機，或當天尚未過完）：僅納入已實際觀測的時段範圍，避免未開機時段被當成 0 人拉低平均
+    """
+    if not dates:
+        return {}
+    marks = ",".join("?" * len(dates))
+    sql = f"""
+        SELECT service_date,
+               MAX(CASE WHEN source = 'taipei_live' OR quality = 0 THEN 1 ELSE 0 END) AS is_live,
+               MIN(CASE WHEN quality > 0 AND m >= {DAY_START} AND m < {DAY_END} THEN (m - {DAY_START}) / {SLOT_MIN} END) AS min_s,
+               MAX(CASE WHEN quality > 0 AND m >= {DAY_START} AND m < {DAY_END} THEN (m - {DAY_START}) / {SLOT_MIN} END) AS max_s
+        FROM (
+            SELECT service_date, source, quality,
+                   CAST(substr(arrival_time, 12, 2) AS INTEGER) * 60
+                 + CAST(substr(arrival_time, 15, 2) AS INTEGER) AS m
+            FROM records WHERE route_id = ? AND service_date IN ({marks})
+        )
+        GROUP BY service_date
+    """
+    windows: dict[str, tuple[int, int]] = {}
+    for r in conn.execute(sql, (route_id, *dates)):
+        if r["is_live"]:
+            if r["min_s"] is not None and r["max_s"] is not None:
+                windows[r["service_date"]] = (int(r["min_s"]), int(r["max_s"]))
+        else:
+            windows[r["service_date"]] = (0, SLOT_COUNT - 1)
+    return windows
+
+
+def _scale_cell(r) -> dict[str, float] | None:
+    valid_n = int(r["valid_n"] or 0)
+    missing_n = int(r["missing_n"] or 0)
+    if valid_n == 0:
+        return None
+    factor = (valid_n + missing_n) / valid_n if missing_n > 0 else 1.0
+    return {
+        "boarding": (r["boarding"] or 0) * factor,
+        "alighting": (r["alighting"] or 0) * factor,
+        "onboard": (r["onboard"] or 0) * factor,
+    }
 
 
 def _dates_used(conn, route_id: str, day_type: str) -> list[str]:
@@ -67,19 +115,33 @@ def compute_forecast(conn: sqlite3.Connection, route_id: str, day_type: str) -> 
         raise NotFound(f"找不到路線 {route_id}")
     dates = _dates_used(conn, route_id, day_type)
 
-    agg: dict[tuple[int, int], dict[str, dict[str, float]]] = defaultdict(dict)
+    agg: dict[tuple[int, int], dict[str, dict[str, float] | None]] = defaultdict(dict)
+    windows = _date_windows(conn, route_id, dates)
     if dates:
         marks = ",".join("?" * len(dates))
         sql = _SLOT_SQL.format(extra=f"AND service_date IN ({marks})")
         for r in conn.execute(sql, (route_id, *dates)):
-            agg[(r["stop_seq"], r["slot"])][r["service_date"]] = {
-                "boarding": r["boarding"], "alighting": r["alighting"], "onboard": r["onboard"]}
+            agg[(r["stop_seq"], r["slot"])][r["service_date"]] = _scale_cell(r)
 
     out = []
     for seq in seqs:
         for slot in range(SLOT_COUNT):
             cell = agg.get((seq, slot), {})
-            series = {k: [cell.get(d, {}).get(k, 0) for d in dates] for k in ("boarding", "alighting", "onboard")}
+            series: dict[str, list[float]] = {"boarding": [], "alighting": [], "onboard": []}
+            for d in dates:
+                win = windows.get(d)
+                if win is None or not (win[0] <= slot <= win[1]):
+                    continue
+                if d in cell:
+                    val = cell[d]
+                    if val is None:
+                        # 該時段在這一站只有「缺站（quality=0）」紀錄 -> 排除不算，不當成 0
+                        continue
+                    for k in series:
+                        series[k].append(val[k])
+                else:
+                    for k in series:
+                        series[k].append(0.0)
             b, b_sd = predict(series["boarding"])
             a, _ = predict(series["alighting"])
             o, o_sd = predict(series["onboard"])
@@ -147,8 +209,14 @@ def stop_curve(conn: sqlite3.Connection, route_id: str, stop_seq: int, day_type:
         marks = ",".join("?" * len(dates))
         sql = _SLOT_SQL.format(extra=f"AND stop_seq = ? AND service_date IN ({marks})")
         for r in conn.execute(sql, (route_id, stop_seq, *dates)):
-            actuals.append({"date": r["service_date"], "slot": r["slot"],
-                            "boarding": r["boarding"], "alighting": r["alighting"], "onboard": r["onboard"]})
+            scaled = _scale_cell(r)
+            if scaled is not None:
+                actuals.append({
+                    "date": r["service_date"], "slot": r["slot"],
+                    "boarding": round(scaled["boarding"], 1),
+                    "alighting": round(scaled["alighting"], 1),
+                    "onboard": round(scaled["onboard"], 1),
+                })
 
     is_net_flow = (
         conn.execute("SELECT 1 FROM collector_sources WHERE route_id = ?", (route_id,)).fetchone() is not None

@@ -16,7 +16,7 @@ from pydantic import BaseModel
 
 from . import auth, demo, forecast, importer, repo, schedule, taipei_bus
 from .db import TursoError, db_mode, get_conn, init_db
-from .models import Route
+from .models import Route, RouteParams
 
 
 @asynccontextmanager
@@ -99,6 +99,11 @@ def create_route(route: Route):
 @app.get("/api/routes/{route_id}", tags=["1.0 管理路線"])
 def get_route(route_id: str):
     return run(repo.get_route, route_id)
+
+
+@app.patch("/api/routes/{route_id}/params", dependencies=[Depends(auth.require_admin)], tags=["1.0 管理路線"])
+def update_route_params(route_id: str, params: RouteParams):
+    return run(repo.update_route_params, route_id, params)
 
 
 @app.delete("/api/routes/{route_id}", dependencies=[Depends(auth.require_admin)], tags=["1.0 管理路線"])
