@@ -24,6 +24,9 @@ Z80 = 1.28   # 約 80% 預測區間
 _M_EXPR = ("(CAST(substr(arrival_time, 12, 2) AS INTEGER) * 60 + CAST(substr(arrival_time, 15, 2) AS INTEGER)"
            " + CASE WHEN CAST(substr(arrival_time, 12, 2) AS INTEGER) < 4 THEN 1440 ELSE 0 END)")
 
+# 即時蒐集日某時段有效人數紀錄占比低於此值，視為該時段缺資料（正常時段約 60%～100%）
+MIN_OBSERVED_RATIO = 0.25
+
 _SLOT_SQL = f"""
     SELECT service_date, stop_seq, (m - {DAY_START}) / {SLOT_MIN} AS slot,
            COUNT(*) AS total_n,
@@ -150,18 +153,29 @@ def compute_forecast(conn: sqlite3.Connection, route_id: str, day_type: str) -> 
 
     agg: dict[tuple[int, int], dict[str, dict[str, float | None] | None]] = defaultdict(dict)
     ob_windows, fl_windows, live_dates = _stop_date_windows(conn, route_id, dates, seqs)
-    # 即時蒐集日：該時段整條路線至少有一筆紀錄，才代表蒐集器當時有在運作
-    covered: dict[str, set[int]] = defaultdict(set)
+    # 即時蒐集日：該時段整條路線的紀錄中，有效人數（quality > 0）須達一定比例才算有觀測；
+    # 否則（蒐集器斷線，或來源暫時沒給人數）視為缺資料，不把未觀測的站當成 0 人
+    obs_cnt: dict[tuple[str, int], list[int]] = defaultdict(lambda: [0, 0])   # (日期, 時段) -> [有效筆數, 總筆數]
     if dates:
         marks = ",".join("?" * len(dates))
         sql = _SLOT_SQL.format(extra=f"AND service_date IN ({marks})")
         for r in conn.execute(sql, (route_id, *dates)):
             agg[(r["stop_seq"], r["slot"])][r["service_date"]] = _scale_cell(r)
-            covered[r["service_date"]].add(r["slot"])
+            cnt = obs_cnt[(r["service_date"], r["slot"])]
+            cnt[0] += int(r["onboard_n"] or 0)
+            cnt[1] += int(r["total_n"] or 0)
+    covered: dict[str, set[int]] = defaultdict(set)
+    for (d, slot), (valid, total) in obs_cnt.items():
+        if total and valid / total >= MIN_OBSERVED_RATIO:
+            covered[d].add(slot)
 
     def _no_data(d: str, slot: int) -> bool:
-        """蒐集中斷（整條路線該時段零紀錄）→ 視為缺資料，不可當成 0 人"""
+        """整條路線該時段沒有任何有效人數 → 視為缺資料，不可當成 0 人"""
         return d in live_dates and slot not in covered[d]
+
+    live_used = [d for d in dates if d in live_dates]
+    route_gap = [bool(live_used) and len(live_used) == len(dates) and all(_no_data(d, i) for d in dates)
+                 for i in range(SLOT_COUNT)]
 
     out = []
     for seq in seqs:
@@ -191,27 +205,34 @@ def compute_forecast(conn: sqlite3.Connection, route_id: str, day_type: str) -> 
                     else:
                         series["boarding"].append(0.0)
                         series["alighting"].append(0.0)
-            if not series["onboard"] and not series["boarding"] and any(_no_data(d, slot) for d in dates):
-                stop_rows.append(None)   # 所有日期在此時段都缺資料，稍後以前後時段內插
+            # 所有日期在此時段都缺有效人數（整線斷訊，或這站的紀錄全是未觀測），稍後以前後時段內插
+            if not series["onboard"] and not series["boarding"] and any(
+                    _no_data(d, slot) or (d in cell and cell[d] is None) for d in dates):
+                stop_rows.append(None)
                 continue
             b, b_sd = predict(series["boarding"])
             a, _ = predict(series["alighting"])
             o, o_sd = predict(series["onboard"])
             stop_rows.append([b, max(0.0, b - Z80 * b_sd), b + Z80 * b_sd, a, o, o + Z80 * o_sd])
-        _interpolate_gaps(stop_rows)
+        # 只有「整條路線在所有同類型日期都斷訊」的時段才標數據異常；單站零星缺值只默默內插
+        anomalies = {i for i in _interpolate_gaps(stop_rows) if route_gap[i]}
         for slot, v in enumerate(stop_rows):
-            out.append((route_id, day_type, seq, slot, *(round(x, 2) for x in v)))
+            out.append((route_id, day_type, seq, slot, *(round(x, 2) for x in v), int(slot in anomalies)))
 
     with conn:
         conn.execute("DELETE FROM forecasts WHERE route_id = ? AND day_type = ?", (route_id, day_type))
-        conn.executemany("INSERT INTO forecasts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", out)
+        conn.executemany(
+            "INSERT INTO forecasts (route_id, day_type, stop_seq, slot, boarding, boarding_lo, boarding_hi, "
+            "alighting, onboard, onboard_hi, anomaly) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", out)
         conn.execute("INSERT OR REPLACE INTO forecast_meta (route_id, day_type, dates_used) VALUES (?, ?, ?)",
                      (route_id, day_type, json.dumps(dates)))
     return dates
 
 
-def _interpolate_gaps(rows: list[list[float] | None]) -> None:
-    """缺資料的時段以前後最近有值的時段線性內插；頭尾（只有單側有值）補 0"""
+def _interpolate_gaps(rows: list[list[float] | None]) -> set[int]:
+    """缺資料的時段以前後最近有值的時段線性內插，回傳被內插的時段；
+    頭尾（只有單側有值）多半是未營運，補 0 且不標異常"""
+    interpolated: set[int] = set()
     known = [i for i, v in enumerate(rows) if v is not None]
     for i, v in enumerate(rows):
         if v is not None:
@@ -221,8 +242,18 @@ def _interpolate_gaps(rows: list[list[float] | None]) -> None:
         if lo is not None and hi is not None:
             t = (i - lo) / (hi - lo)
             rows[i] = [a + (b - a) * t for a, b in zip(rows[lo], rows[hi])]
+            interpolated.add(i)
         else:
             rows[i] = [0.0] * 6   # 頭尾缺口不外推，避免收班時段被憑空補上人數
+    return interpolated
+
+
+def _flag(row) -> bool:
+    """預測列的數據異常標記（舊快取可能沒有此欄位）"""
+    try:
+        return bool(row["anomaly"])
+    except (KeyError, IndexError):
+        return False
 
 
 def _stale(rows) -> bool:
@@ -277,6 +308,8 @@ def route_curves(conn: sqlite3.Connection, route_id: str, day_type: str,
     return {
         "slots": slot_labels(),
         "dates_used": dates,
+        "anomaly": [any(_flag(fc[s["seq"]][i]) for s in stops if i < len(fc[s["seq"]]))
+                    for i in range(SLOT_COUNT)],
         "stops": [{
             "seq": s["seq"], "stop_name": s["stop_name"],
             "boarding": [r["boarding"] for r in fc[s["seq"]]],
@@ -343,6 +376,7 @@ def stop_curve(conn: sqlite3.Connection, route_id: str, stop_seq: int, day_type:
         "boarding_hi": [r["boarding_hi"] for r in rows],
         "alighting": [r["alighting"] for r in rows],
         "onboard": [r["onboard"] for r in rows],
+        "anomaly": [_flag(r) for r in rows],
         "actuals": actuals,
         "is_net_flow": is_net_flow,
     }

@@ -1,0 +1,17 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "local-test-db",
+      "runtimeExecutable": "D:\\Finals\\bus-schedule_B\\.venv\\Scripts\\python.exe",
+      "runtimeArgs": ["-m", "uvicorn", "backend.main:app", "--port", "8001"],
+      "env": {
+        "DB_PATH": "C:\\Users\\wvv27\\AppData\\Local\\Temp\\bus_test.db",
+        "TURSO_DATABASE_URL": "",
+        "TURSO_AUTH_TOKEN": "",
+        "COLLECTOR_ENABLED": "0"
+      },
+      "port": 8001
+    }
+  ]
+}

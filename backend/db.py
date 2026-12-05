@@ -428,6 +428,7 @@ CREATE TABLE IF NOT EXISTS forecasts (
     alighting   REAL NOT NULL,
     onboard     REAL NOT NULL,
     onboard_hi  REAL NOT NULL,
+    anomaly     INTEGER NOT NULL DEFAULT 0,   -- 1 = 所有同類型日期在此時段都缺有效人數，數值為前後時段內插
     PRIMARY KEY (route_id, day_type, stop_seq, slot)
 );
 
@@ -489,5 +490,11 @@ def init_db() -> None:
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(records)").fetchall()}
             if "quality" not in cols:
                 conn.execute("ALTER TABLE records ADD COLUMN quality INTEGER NOT NULL DEFAULT 1")
+            fc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(forecasts)").fetchall()}
+            if "anomaly" not in fc_cols:
+                conn.execute("ALTER TABLE forecasts ADD COLUMN anomaly INTEGER NOT NULL DEFAULT 0")
+                # 舊快取沒有異常標記且用舊算法，清空讓各路線下次開啟時重算（僅預測快取，不動原始紀錄）
+                conn.execute("DELETE FROM forecasts")
+                conn.execute("DELETE FROM forecast_meta")
     finally:
         conn.close()

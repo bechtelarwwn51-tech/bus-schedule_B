@@ -994,7 +994,8 @@ async function tabForecast(body, route, st, seq, prefetched = null) {
     const note = body.querySelector("#fc-note");
     if (note) {
       note.replaceChildren(h(d.dates_used.length
-        ? `<p class="muted">${esc(d.stop_name)}｜${d.day_type_label}｜使用 ${d.dates_used.length} 天資料（${d.dates_used[0]} ～ ${d.dates_used.at(-1)}）｜單位：每 30 分鐘人數</p>`
+        ? `<p class="muted">${esc(d.stop_name)}｜${d.day_type_label}｜使用 ${d.dates_used.length} 天資料（${d.dates_used[0]} ～ ${d.dates_used.at(-1)}）｜單位：每 30 分鐘人數</p>` +
+          (d.anomaly?.some(Boolean) ? `<div class="msg warn">數據異常時段：${esc(anomalyText(d.slots, d.anomaly))}。這段時間所有${d.day_type_label}都沒有有效的車上人數（來源斷訊），圖中灰底區塊為前後時段內插的估計值；之後有正常資料的${d.day_type_label}入庫後會自動改用實測值。</div>` : "")
         : `<div class="msg warn">這條路線還沒有${d.day_type_label}的完跑資料，預測值暫時為 0。請等待自動蒐集完跑入庫，或到「資料」分頁上傳。</div>`));
     }
     if (!chart) return;
@@ -1004,7 +1005,8 @@ async function tabForecast(body, route, st, seq, prefetched = null) {
       { name: "_lo", type: "line", data: d.boarding_lo, stack: "band", symbol: "none", lineStyle: { opacity: 0 }, silent: true, tooltip: { show: false } },
       { name: "預測區間（80%）", type: "line", data: band, stack: "band", symbol: "none", lineStyle: { opacity: 0 }, areaStyle: { color: accent, opacity: 0.18 }, silent: true },
       { name: actLabel, type: "scatter", data: d.actuals.map((a) => [a.slot, a.boarding]), symbolSize: 5, itemStyle: { color: muted, opacity: 0.45 }, tooltip: { show: false } },
-      { name: bLabel, type: "line", data: d.boarding, smooth: true, symbol: "circle", symbolSize: 5, lineStyle: { width: 3, color: accent }, itemStyle: { color: accent } },
+      { name: bLabel, type: "line", data: d.boarding, smooth: true, symbol: "circle", symbolSize: 5, lineStyle: { width: 3, color: accent }, itemStyle: { color: accent },
+        markArea: anomalyMarkArea(d.slots, d.anomaly) },
       { name: aLabel, type: "line", data: d.alighting, smooth: true, symbol: "none", lineStyle: { width: 2, type: "dashed", color: navy }, itemStyle: { color: navy } },
     ];
     if (st.showOnboard) series.push({ name: "離站時車上人數", type: "line", data: d.onboard, smooth: true, symbol: "none", lineStyle: { width: 2.5, color: ok }, itemStyle: { color: ok } });
@@ -1017,6 +1019,7 @@ async function tabForecast(body, route, st, seq, prefetched = null) {
           const i = ps[0].dataIndex;
           let s = `<b>${d.slots[i]}</b><br>${bLabel}：${fmt(d.boarding[i], 1)}（${fmt(d.boarding_lo[i], 1)}～${fmt(d.boarding_hi[i], 1)}）<br>${aLabel}：${fmt(d.alighting[i], 1)}`;
           if (st.showOnboard) s += `<br>離站時車上：<b>${fmt(d.onboard[i], 1)}</b>`;
+          if (d.anomaly?.[i]) s += anomalyLine();
           return s;
         },
       },
@@ -1041,6 +1044,43 @@ async function tabForecast(body, route, st, seq, prefetched = null) {
   await draw();
 }
 
+// ---------- 數據異常標記（所有同類型日期在該時段都缺有效人數，數值為前後時段內插） ----------
+
+const ANOMALY_TIP = "數據異常：所有同類型日期在此時段都缺有效人數，數值為前後時段內插估計";
+const anomalyLine = () => `<br><span style="color:${css("--bad")}">⚠ ${ANOMALY_TIP}</span>`;
+
+/* 把連續的異常時段合併成區段，回傳 [[起, 迄], ...]（時段索引） */
+function anomalyRuns(flags) {
+  const runs = [];
+  (flags || []).forEach((f, i) => {
+    if (!f) return;
+    const last = runs.at(-1);
+    if (last && last[1] === i - 1) last[1] = i; else runs.push([i, i]);
+  });
+  return runs;
+}
+
+/* 時段標籤列成文字，例如「17:30～18:59」 */
+function anomalyText(labels, flags) {
+  return anomalyRuns(flags).map(([a, b]) => {
+    const [hh, mm] = labels[b].split(":").map(Number);
+    const end = hh * 60 + mm + 29;
+    return `${labels[a]}～${String(Math.floor(end / 60) % 24).padStart(2, "0")}:${String(end % 60).padStart(2, "0")}`;
+  }).join("、");
+}
+
+/* 折線圖（boundaryGap:false，x 為時段起點）用的灰底區塊：時段 i 涵蓋 labels[i]～labels[i+1] */
+function anomalyMarkArea(labels, flags) {
+  const runs = anomalyRuns(flags);
+  if (!runs.length) return undefined;
+  return {
+    silent: true,
+    itemStyle: { color: css("--muted"), opacity: 0.16 },
+    label: { show: true, position: "insideTop", color: css("--bad"), fontSize: 11 },
+    data: runs.map(([a, b]) => [{ xAxis: labels[a], name: "數據異常" }, { xAxis: labels[Math.min(b + 1, labels.length - 1)] }]),
+  };
+}
+
 // ---------- 4.0 排班區間 ----------
 
 const GRID_X = { left: 64, right: 28 };   // 排班對照頁的每張圖用同樣的左右邊界，時段才會上下對齊
@@ -1056,10 +1096,14 @@ function intervalOption(d, { compact = false } = {}) {
   const legendItems = ["可行班距區間", "最短班距（車輛限制）", "推薦班距"];
   if (hasActual) legendItems.push(actName);
   legendItems.push("車輛不足");
+  const hasAnomaly = d.slots.some((s) => s.anomaly);
+  if (hasAnomaly) legendItems.push("數據異常");
 
   const series = [
     // 車輛不足的時段：整欄塗紅
     { name: "車輛不足", type: "bar", data: d.slots.map((s) => (s.feasible ? null : yMax)), barWidth: "100%", itemStyle: { color: bad, opacity: 0.14 }, silent: true, tooltip: { show: false } },
+    // 數據異常的時段：整欄灰底
+    { name: "數據異常", type: "bar", data: d.slots.map((s) => (s.anomaly ? yMax : null)), barWidth: "100%", barGap: "-100%", itemStyle: { color: css("--muted"), opacity: 0.2 }, silent: true, tooltip: { show: false } },
     { name: "_base", type: "line", stack: "iv", data: d.slots.map((s) => (s.feasible ? s.min_headway : null)), symbol: "none", lineStyle: { opacity: 0 }, silent: true },
     { name: "可行班距區間", type: "line", stack: "iv", data: d.slots.map((s) => (s.feasible ? +(s.max_headway - s.min_headway).toFixed(1) : null)), symbol: "none", lineStyle: { opacity: 0 }, areaStyle: { color: accent, opacity: 0.2 }, itemStyle: { color: accent }, silent: true },
     { name: "最短班距（車輛限制）", type: "line", data: d.slots.map((s) => s.min_headway), symbol: "none", lineStyle: { type: "dashed", width: 2, color: navy }, itemStyle: { color: navy } },
@@ -1090,7 +1134,7 @@ function intervalOption(d, { compact = false } = {}) {
         const actLine = s.actual_headway != null
           ? `<br>${esc(actName)}：<b>${fmt(s.actual_headway, 1)} 分</b>（每小時 ${fmt(s.actual_trips_per_hour, 1)} 班）`
           : "";
-        return `<b>${s.label}</b>｜${s.feasible ? "可行" : "車輛不足"}<br>尖峰載客：${fmt(s.peak_load_per_hour)} 人/時（${esc(s.peak_stop_name)}）<br>可行區間：${fmt(s.min_headway, 1)}～${fmt(s.max_headway, 1)} 分${actLine}<br>推薦班距：<b>${s.recommended} 分</b>（每小時 ${fmt(s.trips_per_hour, 1)} 班）`;
+        return `<b>${s.label}</b>｜${s.feasible ? "可行" : "車輛不足"}<br>尖峰載客：${fmt(s.peak_load_per_hour)} 人/時（${esc(s.peak_stop_name)}）<br>可行區間：${fmt(s.min_headway, 1)}～${fmt(s.max_headway, 1)} 分${actLine}<br>推薦班距：<b>${s.recommended} 分</b>（每小時 ${fmt(s.trips_per_hour, 1)} 班）` + (s.anomaly ? anomalyLine() : "");
       },
     },
     xAxis: axisStyle({ type: "category", data: labels, boundaryGap: true, splitLine: { show: false },
@@ -1188,9 +1232,10 @@ async function tabInterval(body, route, st, seq, prefetched = null) {
     if (cycleEl) cycleEl.textContent = d.cycle_minutes;
     const noteEl = body.querySelector("#iv-note");
     if (noteEl) {
-      noteEl.replaceChildren(h(d.has_data
+      noteEl.replaceChildren(h((d.has_data
         ? `<p class="muted">${d.day_type_label}｜預測使用 ${d.dates_used.length} 天資料（${d.dates_used[0]} ～ ${d.dates_used.at(-1)}）｜現行班距對照：<b>${esc(d.ref_date ? `${d.ref_date} 單日實際` : "同類型日各時段平均")}</b></p>`
-        : `<div class="msg warn">沒有${d.day_type_label}的資料，所以全天都只套用最長班距 ${d.params.max_headway_minutes} 分鐘。</div>`));
+        : `<div class="msg warn">沒有${d.day_type_label}的資料，所以全天都只套用最長班距 ${d.params.max_headway_minutes} 分鐘。</div>`) +
+        (d.anomaly_slots?.length ? `<div class="msg warn">數據異常時段：${esc(anomalyText(d.slots.map((s) => s.label), d.slots.map((s) => s.anomaly)))}（灰底）。這段時間所有${d.day_type_label}都缺有效人數，推薦班距是用前後時段內插的估計人數算出來的。</div>` : "")));
     }
     const statsEl = body.querySelector("#iv-stats");
     if (statsEl) {
@@ -1241,7 +1286,7 @@ async function tabInterval(body, route, st, seq, prefetched = null) {
         <td class="num"><b>${s.recommended}</b></td>
         <td class="num">${fmt(s.trips_per_hour, 1)}</td>
         <td class="num">${Math.round(s.expected_load_factor * 100)}%</td>
-        <td>${s.feasible ? `<span class="pill ok">可行</span>` : `<span class="pill bad">車輛不足，需＋${s.extra_vehicles} 輛</span>`}</td>
+        <td>${s.feasible ? `<span class="pill ok">可行</span>` : `<span class="pill bad">車輛不足，需＋${s.extra_vehicles} 輛</span>`}${s.anomaly ? ` <span class="pill muted" title="${esc(ANOMALY_TIP)}">數據異常</span>` : ""}</td>
       </tr>`).join("");
     const tblEl = body.querySelector("#iv-table");
     if (tblEl) {
@@ -1304,6 +1349,7 @@ async function tabOverview(body, route, st, seq, prefetched = null) {
             <span class="chip"><b style="color:var(--accent)">━</b> 預測上車</span>
             <span class="chip"><b style="color:var(--navy)">▇</b> 離站時車上人數</span>
             <span class="chip"><b style="color:var(--accent);opacity:.5">▇</b> 這個時段全線最擠的站</span>
+            <span class="chip"><b style="color:var(--muted);opacity:.5">▇</b> 數據異常（內插估計）</span>
           </div>
         </div>
         <p class="hint">每站的縱軸刻度相同，可以直接比較各站人數。排班看的是「全線最擠那一站的車上人數」，所以班次會跟著橘色底那幾段的曲線高低變化。</p>
@@ -1330,9 +1376,10 @@ async function tabOverview(body, route, st, seq, prefetched = null) {
     disposeCharts();
     const noteEl = body.querySelector("#ov-note");
     if (noteEl) {
-      noteEl.replaceChildren(h(d.has_data
+      noteEl.replaceChildren(h((d.has_data
         ? `<p class="muted">${d.day_type_label}｜使用 ${d.dates_used.length} 天資料｜推薦每日 ${d.summary.recommended_trips_per_day} 班（現行平均 ${d.summary.current_trips_per_day ?? "—"} 班）${d.summary.infeasible_slots ? `｜<span style="color:var(--bad)">${d.summary.infeasible_slots} 個時段車輛不足</span>` : ""}</p>`
-        : `<div class="msg warn">沒有${d.day_type_label}的資料，請先到「資料」分頁上傳或等待自動蒐集入庫。</div>`));
+        : `<div class="msg warn">沒有${d.day_type_label}的資料，請先到「資料」分頁上傳或等待自動蒐集入庫。</div>`) +
+        (d.anomaly_slots?.length ? `<div class="msg warn">數據異常時段：${esc(anomalyText(d.slots.map((s) => s.label), d.slots.map((s) => s.anomaly)))}（灰底，數值為前後時段內插估計）</div>` : "")));
     }
 
     const stopsEl = body.querySelector("#ov-stops");
@@ -1384,7 +1431,8 @@ async function tabOverview(body, route, st, seq, prefetched = null) {
           formatter: (ps) => {
             const k = ps[0].dataIndex, slot = d.slots[k];
             return `<b>${labels[k]}｜${esc(s.stop_name)}</b><br>預測上車：${fmt(s.boarding[k], 1)}<br>離站時車上：${fmt(s.onboard[k], 1)}` +
-              (slot.peak_stop_seq === s.seq ? `<br><span style="color:${accent}">全線最擠的站，決定這個時段的班距</span>` : "");
+              (slot.peak_stop_seq === s.seq ? `<br><span style="color:${accent}">全線最擠的站，決定這個時段的班距</span>` : "") +
+              (slot.anomaly ? anomalyLine() : "");
           },
         },
         xAxis: axisStyle({ type: "category", data: labels, boundaryGap: true, splitLine: { show: false },
@@ -1393,6 +1441,8 @@ async function tabOverview(body, route, st, seq, prefetched = null) {
         series: [
           { name: "_peak", type: "bar", barWidth: "100%", silent: true, tooltip: { show: false },
             data: d.slots.map((slot) => (slot.peak_stop_seq === s.seq ? yMax : null)), itemStyle: { color: accent, opacity: 0.16 } },
+          { name: "_anomaly", type: "bar", barWidth: "100%", barGap: "-100%", silent: true, tooltip: { show: false },
+            data: d.slots.map((slot) => (slot.anomaly ? yMax : null)), itemStyle: { color: muted, opacity: 0.2 } },
           { name: "離站時車上人數", type: "line", data: s.onboard, smooth: true, symbol: "none", lineStyle: { width: 1.5, color: navy }, areaStyle: { color: navy, opacity: 0.14 } },
           { name: "預測上車", type: "line", data: s.boarding, smooth: true, symbol: "none", lineStyle: { width: 2, color: accent } },
         ],

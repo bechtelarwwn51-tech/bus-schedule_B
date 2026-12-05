@@ -13,7 +13,7 @@ import math
 import sqlite3
 
 from .db import batch_queries
-from .forecast import load_forecast, route_curves
+from .forecast import _flag, load_forecast, route_curves
 from .repo import NotFound, get_route
 from .timeslots import (
     DAY_END, DAY_START, DAY_TYPES, SLOT_COUNT, SLOT_MIN,
@@ -73,6 +73,7 @@ def compute_interval(conn: sqlite3.Connection, route_id: str, day_type: str,
             "actual_headway": act_slot["headway"],
             "actual_trips_per_hour": act_slot["trips_per_hour"],
             "feasible": feasible,
+            "anomaly": any(_flag(rows[i]) for rows in fc.values()),
             # 車輛不足時：要讓班距縮到最長班距以內，需要再加幾輛車
             "extra_vehicles": 0 if feasible else max(1, math.ceil(cycle / max_hw) - p["fleet_size"]),
         })
@@ -117,6 +118,7 @@ def compute_interval(conn: sqlite3.Connection, route_id: str, day_type: str,
             "by_hour": [{"hour": f"{h % 24:02d}", "minutes": [{"m": m, "inferred": False} for m in ms]}
                         for h, ms in sorted(rec_by_hour.items())],
         },
+        "anomaly_slots": [s["label"] for s in slots if s["anomaly"]],
         "summary": {
             "recommended_trips_per_day": len(departures),
             "current_trips_per_day": actual_info["current_trips_per_day"],
