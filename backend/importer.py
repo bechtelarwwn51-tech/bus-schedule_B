@@ -102,10 +102,10 @@ def import_rows(conn: sqlite3.Connection, route_id: str, rows: list[tuple[int, d
         if r.get("quality", "") != "":
             try:
                 quality = int(r["quality"])
-                if quality not in (0, 1, 2):
+                if quality not in (0, 1, 2, 3):
                     raise ValueError
             except ValueError:
-                problems.append("quality 必須是 0、1 或 2")
+                problems.append("quality 必須是 0、1、2 或 3")
         explicit_onboard = None
         if source == "taipei_live" and r.get("onboard", "") != "":
             try:
@@ -195,7 +195,7 @@ def records_summary(conn: sqlite3.Connection, route_id: str) -> dict:
                COUNT(*) AS n,
                SUM(CASE WHEN quality > 0 THEN 1 ELSE 0 END) AS valid_n,
                SUM(CASE WHEN quality = 0 THEN 1 ELSE 0 END) AS missing_n,
-               SUM(CASE WHEN quality > 0 THEN boarding ELSE 0 END) AS boarding
+               SUM(CASE WHEN quality IN (1, 2) THEN boarding ELSE 0 END) AS boarding
         FROM records WHERE route_id = ? GROUP BY service_date ORDER BY service_date
         """, (route_id,)),
         ("""

@@ -20,17 +20,21 @@ from .timeslots import (
 
 Z80 = 1.28   # 約 80% 預測區間
 
+# 到站時間換成「營運日第幾分鐘」：凌晨 00:00～03:59 視為前一營運日 24:00 之後
+_M_EXPR = ("(CAST(substr(arrival_time, 12, 2) AS INTEGER) * 60 + CAST(substr(arrival_time, 15, 2) AS INTEGER)"
+           " + CASE WHEN CAST(substr(arrival_time, 12, 2) AS INTEGER) < 4 THEN 1440 ELSE 0 END)")
+
 _SLOT_SQL = f"""
     SELECT service_date, stop_seq, (m - {DAY_START}) / {SLOT_MIN} AS slot,
-           SUM(CASE WHEN quality > 0 THEN 1 ELSE 0 END) AS valid_n,
-           SUM(CASE WHEN quality = 0 THEN 1 ELSE 0 END) AS missing_n,
-           SUM(CASE WHEN quality > 0 THEN boarding ELSE 0 END) AS boarding,
-           SUM(CASE WHEN quality > 0 THEN alighting ELSE 0 END) AS alighting,
+           COUNT(*) AS total_n,
+           SUM(CASE WHEN quality > 0 THEN 1 ELSE 0 END) AS onboard_n,
+           SUM(CASE WHEN quality IN (1, 2) THEN 1 ELSE 0 END) AS flow_n,
+           SUM(CASE WHEN quality IN (1, 2) THEN boarding ELSE 0 END) AS boarding,
+           SUM(CASE WHEN quality IN (1, 2) THEN alighting ELSE 0 END) AS alighting,
            SUM(CASE WHEN quality > 0 THEN onboard ELSE 0 END) AS onboard
     FROM (
         SELECT service_date, stop_seq, boarding, alighting, onboard, quality,
-               CAST(substr(arrival_time, 12, 2) AS INTEGER) * 60
-             + CAST(substr(arrival_time, 15, 2) AS INTEGER) AS m
+               {_M_EXPR} AS m
         FROM records WHERE route_id = ? {{extra}}
     )
     WHERE m >= {DAY_START} AND m < {DAY_END}
@@ -38,47 +42,74 @@ _SLOT_SQL = f"""
 """
 
 
-def _date_windows(conn, route_id: str, dates: list[str]) -> dict[str, tuple[int, int]]:
-    """回傳每一天的有效觀測時段範圍 [min_slot, max_slot]：
+def _stop_date_windows(conn, route_id: str, dates: list[str], seqs: list[int]) -> tuple[
+    dict[tuple[str, int], tuple[int, int]],
+    dict[tuple[str, int], tuple[int, int]],
+]:
+    """依（日期, 站序）各自計算有效觀測時段範圍 [min_slot, max_slot]：
     - 一般完整匯入日（CSV / 範例）：全天 (0, SLOT_COUNT - 1)
-    - 即時蒐集日（半天剛開機，或當天尚未過完）：僅納入已實際觀測的時段範圍，避免未開機時段被當成 0 人拉低平均
+    - 即時蒐集日：每一站各自依實際已入庫之有效觀測範圍判斷，避免剛開機時後段半途車先入庫、導致前段站點被誤填 0 人
     """
-    if not dates:
-        return {}
+    if not dates or not seqs:
+        return {}, {}
     marks = ",".join("?" * len(dates))
-    sql = f"""
-        SELECT service_date,
-               MAX(CASE WHEN source = 'taipei_live' OR quality = 0 THEN 1 ELSE 0 END) AS is_live,
-               MIN(CASE WHEN quality > 0 AND m >= {DAY_START} AND m < {DAY_END} THEN (m - {DAY_START}) / {SLOT_MIN} END) AS min_s,
-               MAX(CASE WHEN quality > 0 AND m >= {DAY_START} AND m < {DAY_END} THEN (m - {DAY_START}) / {SLOT_MIN} END) AS max_s
+    c_live, c_win = batch_queries(conn, [
+        (f"SELECT DISTINCT service_date FROM records WHERE route_id = ? AND service_date IN ({marks}) "
+         f"AND (source = 'taipei_live' OR quality <> 1)", (route_id, *dates)),
+        (f"""
+        SELECT service_date, stop_seq,
+               MIN(CASE WHEN quality > 0 THEN s END) AS min_ob,
+               MAX(CASE WHEN quality > 0 THEN s END) AS max_ob,
+               MIN(CASE WHEN quality IN (1, 2) THEN s END) AS min_fl,
+               MAX(CASE WHEN quality IN (1, 2) THEN s END) AS max_fl
         FROM (
-            SELECT service_date, source, quality,
-                   CAST(substr(arrival_time, 12, 2) AS INTEGER) * 60
-                 + CAST(substr(arrival_time, 15, 2) AS INTEGER) AS m
+            SELECT service_date, stop_seq, quality,
+                   ({_M_EXPR} - {DAY_START}) / {SLOT_MIN} AS s,
+                   {_M_EXPR} AS m
             FROM records WHERE route_id = ? AND service_date IN ({marks})
         )
-        GROUP BY service_date
-    """
-    windows: dict[str, tuple[int, int]] = {}
-    for r in conn.execute(sql, (route_id, *dates)):
-        if r["is_live"]:
-            if r["min_s"] is not None and r["max_s"] is not None:
-                windows[r["service_date"]] = (int(r["min_s"]), int(r["max_s"]))
-        else:
-            windows[r["service_date"]] = (0, SLOT_COUNT - 1)
-    return windows
+        WHERE m >= {DAY_START} AND m < {DAY_END}
+        GROUP BY service_date, stop_seq
+        """, (route_id, *dates)),
+    ])
+    live_dates = {r[0] for r in c_live.fetchall()}
+    ob_win: dict[tuple[str, int], tuple[int, int]] = {}
+    fl_win: dict[tuple[str, int], tuple[int, int]] = {}
+
+    for d in dates:
+        if d not in live_dates:
+            for seq in seqs:
+                ob_win[(d, seq)] = (0, SLOT_COUNT - 1)
+                fl_win[(d, seq)] = (0, SLOT_COUNT - 1)
+
+    for r in c_win.fetchall():
+        d, seq = r["service_date"], int(r["stop_seq"])
+        if d in live_dates:
+            if r["min_ob"] is not None and r["max_ob"] is not None:
+                ob_win[(d, seq)] = (int(r["min_ob"]), int(r["max_ob"]))
+            if r["min_fl"] is not None and r["max_fl"] is not None:
+                fl_win[(d, seq)] = (int(r["min_fl"]), int(r["max_fl"]))
+    return ob_win, fl_win
 
 
-def _scale_cell(r) -> dict[str, float] | None:
-    valid_n = int(r["valid_n"] or 0)
-    missing_n = int(r["missing_n"] or 0)
-    if valid_n == 0:
+def _scale_cell(r) -> dict[str, float | None] | None:
+    total_n = int(r["total_n"] or 0)
+    onboard_n = int(r["onboard_n"] or 0)
+    flow_n = int(r["flow_n"] or 0)
+    if onboard_n == 0:
         return None
-    factor = (valid_n + missing_n) / valid_n if missing_n > 0 else 1.0
+    ob_factor = total_n / onboard_n
+    if flow_n > 0:
+        fl_factor = total_n / flow_n
+        b_val: float | None = (r["boarding"] or 0) * fl_factor
+        a_val: float | None = (r["alighting"] or 0) * fl_factor
+    else:
+        # 該時段僅有 quality=3（半途接上首站）：車上人數有效，但上下車差額未知不當成 0
+        b_val, a_val = None, None
     return {
-        "boarding": (r["boarding"] or 0) * factor,
-        "alighting": (r["alighting"] or 0) * factor,
-        "onboard": (r["onboard"] or 0) * factor,
+        "boarding": b_val,
+        "alighting": a_val,
+        "onboard": (r["onboard"] or 0) * ob_factor,
     }
 
 
@@ -116,8 +147,8 @@ def compute_forecast(conn: sqlite3.Connection, route_id: str, day_type: str) -> 
         raise NotFound(f"找不到路線 {route_id}")
     dates = _dates_used(conn, route_id, day_type)
 
-    agg: dict[tuple[int, int], dict[str, dict[str, float] | None]] = defaultdict(dict)
-    windows = _date_windows(conn, route_id, dates)
+    agg: dict[tuple[int, int], dict[str, dict[str, float | None] | None]] = defaultdict(dict)
+    ob_windows, fl_windows = _stop_date_windows(conn, route_id, dates, seqs)
     if dates:
         marks = ",".join("?" * len(dates))
         sql = _SLOT_SQL.format(extra=f"AND service_date IN ({marks})")
@@ -130,19 +161,25 @@ def compute_forecast(conn: sqlite3.Connection, route_id: str, day_type: str) -> 
             cell = agg.get((seq, slot), {})
             series: dict[str, list[float]] = {"boarding": [], "alighting": [], "onboard": []}
             for d in dates:
-                win = windows.get(d)
-                if win is None or not (win[0] <= slot <= win[1]):
-                    continue
-                if d in cell:
-                    val = cell[d]
-                    if val is None:
-                        # 該時段在這一站只有「缺站（quality=0）」紀錄 -> 排除不算，不當成 0
-                        continue
-                    for k in series:
-                        series[k].append(val[k])
-                else:
-                    for k in series:
-                        series[k].append(0.0)
+                ob_w = ob_windows.get((d, seq))
+                if ob_w is not None and (ob_w[0] <= slot <= ob_w[1]):
+                    if d in cell:
+                        val = cell[d]
+                        if val is not None and val["onboard"] is not None:
+                            series["onboard"].append(float(val["onboard"]))
+                    else:
+                        series["onboard"].append(0.0)
+
+                fl_w = fl_windows.get((d, seq))
+                if fl_w is not None and (fl_w[0] <= slot <= fl_w[1]):
+                    if d in cell:
+                        val = cell[d]
+                        if val is not None and val["boarding"] is not None:
+                            series["boarding"].append(float(val["boarding"]))
+                            series["alighting"].append(float(val["alighting"] or 0.0))
+                    else:
+                        series["boarding"].append(0.0)
+                        series["alighting"].append(0.0)
             b, b_sd = predict(series["boarding"])
             a, _ = predict(series["alighting"])
             o, o_sd = predict(series["onboard"])
@@ -245,12 +282,12 @@ def stop_curve(conn: sqlite3.Connection, route_id: str, stop_seq: int, day_type:
         sql = _SLOT_SQL.format(extra=f"AND stop_seq = ? AND service_date IN ({marks})")
         for r in conn.execute(sql, (route_id, stop_seq, *dates)):
             scaled = _scale_cell(r)
-            if scaled is not None:
+            if scaled is not None and scaled["boarding"] is not None:
                 actuals.append({
                     "date": r["service_date"], "slot": r["slot"],
-                    "boarding": round(scaled["boarding"], 1),
-                    "alighting": round(scaled["alighting"], 1),
-                    "onboard": round(scaled["onboard"], 1),
+                    "boarding": round(float(scaled["boarding"]), 1),
+                    "alighting": round(float(scaled["alighting"] or 0.0), 1),
+                    "onboard": round(float(scaled["onboard"] or 0.0), 1),
                 })
 
     return {

@@ -29,7 +29,16 @@ async def lifespan(_app: FastAPI):
         await taipei_bus.collector.stop()
 
 
-app = FastAPI(title="公車週期性排班推薦系統", version="1.1", lifespan=lifespan)
+app = FastAPI(title="公車週期性排班推薦系統", version="1.2", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def no_stale_static_cache(request: Request, call_next):
+    response = await call_next(request)
+    p = request.url.path
+    if p == "/" or p.endswith((".html", ".js", ".css")):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 DAY_TYPE = Query("weekday", pattern="^(weekday|saturday|sunday)$", description="weekday／saturday／sunday")

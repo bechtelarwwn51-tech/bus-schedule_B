@@ -351,8 +351,9 @@ def _finalize_trip_rows(
     stops_obs: dict[str, dict[str, Any]],
 ) -> list[tuple[int, dict[str, str]]] | None:
     """組裝完跑或收班班次（只要觀測滿 3 站以上即保留入庫）：
-    - quality = 1：實際觀測到站點人數
+    - quality = 1：實際觀測到站點人數（車上人數與淨上下車皆有效）
     - quality = 2：前後短距離內皆有訊號，中間小站過站不停（延續車上人數，納入預測）
+    - quality = 3：半途或斷訊後重新接上之首站（車上人數真實有效納入預測；淨上下車因缺前站則排除不算）
     - quality = 0：半途才開始錄的前段、長距離斷訊或提早失聯的尾段（存檔留底，預測時排除）
     """
     n_stops = len(stop_list)
@@ -433,7 +434,8 @@ def _finalize_trip_rows(
                 boarding = max(0, delta)
                 alighting = max(0, -delta)
             else:
-                # 剛從未觀測區段接上第一筆觀測：保留真實車上人數，但不把前段累積人數誤算成本站上車
+                # 剛從未觀測區段接上第一筆觀測：標記 quality=3，保留真實車上人數，且不將未知差額當成 0 上車拉低平均
+                q = 3
                 boarding, alighting = 0, 0
         prev_onboard = cur_onboard
         rows.append((

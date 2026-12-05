@@ -114,7 +114,7 @@ def compute_interval(conn: sqlite3.Connection, route_id: str, day_type: str,
         "actual_timetable": actual_info["timetable"],
         "recommended_timetable": {
             "trip_count": len(departures),
-            "by_hour": [{"hour": f"{h:02d}", "minutes": [{"m": m, "inferred": False} for m in ms]}
+            "by_hour": [{"hour": f"{h % 24:02d}", "minutes": [{"m": m, "inferred": False} for m in ms]}
                         for h, ms in sorted(rec_by_hour.items())],
         },
         "summary": {
@@ -181,24 +181,36 @@ def _compute_actual_schedule(conn, route_id: str, dates: list[str], ref_date: st
         }
 
     marks = ",".join("?" * len(dates))
-    rows = conn.execute(
-        f"SELECT service_date, trip_id, arrival_time, quality FROM records "
-        f"WHERE route_id = ? AND stop_seq = 1 AND service_date IN ({marks}) "
-        f"ORDER BY service_date, arrival_time",
-        (route_id, *dates),
-    ).fetchall()
+    c_deps, c_first = batch_queries(conn, [
+        (f"SELECT service_date, trip_id, arrival_time, quality FROM records "
+         f"WHERE route_id = ? AND stop_seq = 1 AND service_date IN ({marks}) "
+         f"ORDER BY service_date, arrival_time", (route_id, *dates)),
+        (f"SELECT service_date, MIN(arrival_time) AS first_obs FROM records "
+         f"WHERE route_id = ? AND service_date IN ({marks}) AND quality > 0 "
+         f"GROUP BY service_date", (route_id, *dates)),
+    ])
 
-    by_date: dict[str, list[tuple[float, int]]] = {d: [] for d in dates}
-    for r in rows:
+    def _to_mins(iso_str: str) -> float | None:
         try:
-            dt = datetime.fromisoformat(r["arrival_time"])
+            dt = datetime.fromisoformat(iso_str)
             mins = dt.hour * 60 + dt.minute + dt.second / 60.0
             # 凌晨跨午夜班次（00:00～03:59）排在當日 24:00 之後
-            if mins < 4 * 60:
-                mins += 24 * 60
+            return mins + 24 * 60 if mins < 4 * 60 else mins
         except ValueError:
-            continue
-        by_date.setdefault(r["service_date"], []).append((mins, int(r["quality"])))
+            return None
+
+    first_obs_min: dict[str, float] = {}
+    for r in c_first.fetchall():
+        if r["first_obs"]:
+            m = _to_mins(r["first_obs"])
+            if m is not None:
+                first_obs_min[r["service_date"]] = m
+
+    by_date: dict[str, list[tuple[float, int]]] = {d: [] for d in dates}
+    for r in c_deps.fetchall():
+        mins = _to_mins(r["arrival_time"])
+        if mins is not None:
+            by_date.setdefault(r["service_date"], []).append((mins, int(r["quality"])))
 
     for d in by_date:
         by_date[d].sort(key=lambda x: x[0])
@@ -215,7 +227,13 @@ def _compute_actual_schedule(conn, route_id: str, dates: list[str], ref_date: st
 
     slot_rates_list: list[list[float]] = [[] for _ in range(SLOT_COUNT)]
     for d in target_dates:
-        day_rates = _day_slot_rates([m for m, _ in by_date.get(d, [])])
+        day_items = by_date.get(d, [])
+        cutoff = first_obs_min.get(d, 0.0) - 3.0
+        # 排除開機前已發車、僅靠後段反推回起站的半途車（因開機前已有其他班次完跑未收錄，納入會低估發車密度）
+        clean_mins = [m for m, q in day_items if q > 0 or m >= cutoff]
+        if not clean_mins and chosen_date:
+            clean_mins = [m for m, _ in day_items]
+        day_rates = _day_slot_rates(clean_mins)
         for s, val in day_rates.items():
             slot_rates_list[s].append(val)
 
@@ -239,7 +257,7 @@ def _compute_actual_schedule(conn, route_id: str, dates: list[str], ref_date: st
     if chosen_date:
         day_deps = by_date.get(chosen_date, [])
         for mins, q in day_deps:
-            total_m = int(round(mins)) % (24 * 60)
+            total_m = int(round(mins))
             inferred = (q == 0)
             if inferred:
                 has_inferred = True
@@ -265,7 +283,7 @@ def _compute_actual_schedule(conn, route_id: str, dates: list[str], ref_date: st
             "label": tt_label,
             "trip_count": tt_count,
             "has_inferred": has_inferred,
-            "by_hour": [{"hour": f"{h:02d}", "minutes": ms} for h, ms in sorted(by_hour.items())],
+            "by_hour": [{"hour": f"{h % 24:02d}", "minutes": ms} for h, ms in sorted(by_hour.items())],
         },
     }
 
@@ -375,7 +393,7 @@ def timetable(conn, plan_id: int, day_type: str) -> dict:
         "day_type": day_type, "day_type_label": DAY_TYPES[day_type],
         "first_stop": stops[0]["stop_name"], "last_stop": stops[-1]["stop_name"],
         "trip_count": len(deps),
-        "by_hour": [{"hour": f"{h:02d}", "minutes": m} for h, m in sorted(by_hour.items())],
+        "by_hour": [{"hour": f"{h % 24:02d}", "minutes": m} for h, m in sorted(by_hour.items())],
         "stops": [s["stop_name"] for s in stops],
         "trips": [[fmt_minutes(d + off) for off in offsets] for d in deps],
     }

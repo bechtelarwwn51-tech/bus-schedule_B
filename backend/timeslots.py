@@ -1,10 +1,10 @@
 """時段與日期類型的共用設定"""
 from datetime import date
 
-DAY_START = 5 * 60 + 30   # 05:30 開始
-DAY_END = 23 * 60         # 23:00 結束
+DAY_START = 5 * 60        # 05:00 開始
+DAY_END = 25 * 60         # 隔天 01:00 結束（凌晨時間以 24:00 之後計）
 SLOT_MIN = 30             # 每 30 分鐘一個時段
-SLOT_COUNT = (DAY_END - DAY_START) // SLOT_MIN   # 35 個時段
+SLOT_COUNT = (DAY_END - DAY_START) // SLOT_MIN   # 40 個時段
 
 DAY_TYPES = {"weekday": "平日", "saturday": "週六", "sunday": "週日"}
 
@@ -14,7 +14,7 @@ HISTORY_DAYS = {"weekday": 20, "saturday": 6, "sunday": 6}
 
 def fmt_minutes(m: int) -> str:
     """把「一天中的第幾分鐘」轉成 HH:MM"""
-    return f"{m // 60:02d}:{m % 60:02d}"
+    return f"{(m // 60) % 24:02d}:{m % 60:02d}"
 
 
 def slot_label(i: int) -> str:
