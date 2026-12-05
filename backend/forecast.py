@@ -194,6 +194,14 @@ def compute_forecast(conn: sqlite3.Connection, route_id: str, day_type: str) -> 
     return dates
 
 
+def _stale(rows) -> bool:
+    """快取的時段數與目前排班時段設定不符（例如時段範圍調整過）時視為過期，需重算"""
+    if not rows:
+        return True
+    n_stops = len({r["stop_seq"] for r in rows})
+    return len(rows) != n_stops * SLOT_COUNT or max(r["slot"] for r in rows) != SLOT_COUNT - 1
+
+
 def ensure_forecast(conn, route_id: str, day_type: str) -> list[str]:
     meta = conn.execute("SELECT dates_used FROM forecast_meta WHERE route_id = ? AND day_type = ?",
                         (route_id, day_type)).fetchone()
@@ -210,7 +218,7 @@ def load_forecast(conn, route_id: str, day_type: str) -> tuple[list[str], dict[i
     ])
     meta = c_meta.fetchone()
     rows = c_rows.fetchall()
-    if meta is None or not rows:
+    if meta is None or _stale(rows):
         dates = compute_forecast(conn, route_id, day_type)
         rows = conn.execute(
             "SELECT * FROM forecasts WHERE route_id = ? AND day_type = ? ORDER BY stop_seq, slot",
@@ -267,7 +275,7 @@ def stop_curve(conn: sqlite3.Connection, route_id: str, stop_seq: int, day_type:
     rows = c_fc.fetchall()
     is_net_flow = c_net.fetchone() is not None
 
-    if meta is None or not rows:
+    if meta is None or not rows or len(rows) != SLOT_COUNT:
         dates = compute_forecast(conn, route_id, day_type)
         rows = conn.execute(
             "SELECT * FROM forecasts WHERE route_id = ? AND day_type = ? AND stop_seq = ? ORDER BY slot",

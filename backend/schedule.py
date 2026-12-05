@@ -307,7 +307,8 @@ def _build_average_departures(slot_headways: list[float | None]) -> list[int]:
 def build_departures(headways: list[int]) -> list[int]:
     """依每個時段的班距排出起站發車時間（一天中的第幾分鐘）"""
     out, t = [], DAY_START
-    while t < DAY_END:
+    # 舊方案可能是較少時段存的，超出其時段數就停止，避免索引越界
+    while t < DAY_END and (t - DAY_START) // SLOT_MIN < len(headways):
         out.append(t)
         t += headways[(t - DAY_START) // SLOT_MIN]
     return out
