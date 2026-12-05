@@ -45,13 +45,14 @@ _SLOT_SQL = f"""
 def _stop_date_windows(conn, route_id: str, dates: list[str], seqs: list[int]) -> tuple[
     dict[tuple[str, int], tuple[int, int]],
     dict[tuple[str, int], tuple[int, int]],
+    set[str],
 ]:
     """依（日期, 站序）各自計算有效觀測時段範圍 [min_slot, max_slot]：
     - 一般完整匯入日（CSV / 範例）：全天 (0, SLOT_COUNT - 1)
     - 即時蒐集日：每一站各自依實際已入庫之有效觀測範圍判斷，避免剛開機時後段半途車先入庫、導致前段站點被誤填 0 人
     """
     if not dates or not seqs:
-        return {}, {}
+        return {}, {}, set()
     marks = ",".join("?" * len(dates))
     c_live, c_win = batch_queries(conn, [
         (f"SELECT DISTINCT service_date FROM records WHERE route_id = ? AND service_date IN ({marks}) "
@@ -89,7 +90,7 @@ def _stop_date_windows(conn, route_id: str, dates: list[str], seqs: list[int]) -
                 ob_win[(d, seq)] = (int(r["min_ob"]), int(r["max_ob"]))
             if r["min_fl"] is not None and r["max_fl"] is not None:
                 fl_win[(d, seq)] = (int(r["min_fl"]), int(r["max_fl"]))
-    return ob_win, fl_win
+    return ob_win, fl_win, live_dates
 
 
 def _scale_cell(r) -> dict[str, float | None] | None:
@@ -148,20 +149,30 @@ def compute_forecast(conn: sqlite3.Connection, route_id: str, day_type: str) -> 
     dates = _dates_used(conn, route_id, day_type)
 
     agg: dict[tuple[int, int], dict[str, dict[str, float | None] | None]] = defaultdict(dict)
-    ob_windows, fl_windows = _stop_date_windows(conn, route_id, dates, seqs)
+    ob_windows, fl_windows, live_dates = _stop_date_windows(conn, route_id, dates, seqs)
+    # 即時蒐集日：該時段整條路線至少有一筆紀錄，才代表蒐集器當時有在運作
+    covered: dict[str, set[int]] = defaultdict(set)
     if dates:
         marks = ",".join("?" * len(dates))
         sql = _SLOT_SQL.format(extra=f"AND service_date IN ({marks})")
         for r in conn.execute(sql, (route_id, *dates)):
             agg[(r["stop_seq"], r["slot"])][r["service_date"]] = _scale_cell(r)
+            covered[r["service_date"]].add(r["slot"])
+
+    def _no_data(d: str, slot: int) -> bool:
+        """蒐集中斷（整條路線該時段零紀錄）→ 視為缺資料，不可當成 0 人"""
+        return d in live_dates and slot not in covered[d]
 
     out = []
     for seq in seqs:
+        stop_rows: list[list[float] | None] = []
         for slot in range(SLOT_COUNT):
             cell = agg.get((seq, slot), {})
             series: dict[str, list[float]] = {"boarding": [], "alighting": [], "onboard": []}
             for d in dates:
                 ob_w = ob_windows.get((d, seq))
+                if _no_data(d, slot):
+                    continue
                 if ob_w is not None and (ob_w[0] <= slot <= ob_w[1]):
                     if d in cell:
                         val = cell[d]
@@ -180,11 +191,16 @@ def compute_forecast(conn: sqlite3.Connection, route_id: str, day_type: str) -> 
                     else:
                         series["boarding"].append(0.0)
                         series["alighting"].append(0.0)
+            if not series["onboard"] and not series["boarding"] and any(_no_data(d, slot) for d in dates):
+                stop_rows.append(None)   # 所有日期在此時段都缺資料，稍後以前後時段內插
+                continue
             b, b_sd = predict(series["boarding"])
             a, _ = predict(series["alighting"])
             o, o_sd = predict(series["onboard"])
-            out.append((route_id, day_type, seq, slot, round(b, 2), round(max(0.0, b - Z80 * b_sd), 2),
-                        round(b + Z80 * b_sd, 2), round(a, 2), round(o, 2), round(o + Z80 * o_sd, 2)))
+            stop_rows.append([b, max(0.0, b - Z80 * b_sd), b + Z80 * b_sd, a, o, o + Z80 * o_sd])
+        _interpolate_gaps(stop_rows)
+        for slot, v in enumerate(stop_rows):
+            out.append((route_id, day_type, seq, slot, *(round(x, 2) for x in v)))
 
     with conn:
         conn.execute("DELETE FROM forecasts WHERE route_id = ? AND day_type = ?", (route_id, day_type))
@@ -192,6 +208,21 @@ def compute_forecast(conn: sqlite3.Connection, route_id: str, day_type: str) -> 
         conn.execute("INSERT OR REPLACE INTO forecast_meta (route_id, day_type, dates_used) VALUES (?, ?, ?)",
                      (route_id, day_type, json.dumps(dates)))
     return dates
+
+
+def _interpolate_gaps(rows: list[list[float] | None]) -> None:
+    """缺資料的時段以前後最近有值的時段線性內插；頭尾（只有單側有值）補 0"""
+    known = [i for i, v in enumerate(rows) if v is not None]
+    for i, v in enumerate(rows):
+        if v is not None:
+            continue
+        lo = max((k for k in known if k < i), default=None)
+        hi = min((k for k in known if k > i), default=None)
+        if lo is not None and hi is not None:
+            t = (i - lo) / (hi - lo)
+            rows[i] = [a + (b - a) * t for a, b in zip(rows[lo], rows[hi])]
+        else:
+            rows[i] = [0.0] * 6   # 頭尾缺口不外推，避免收班時段被憑空補上人數
 
 
 def _stale(rows) -> bool:
