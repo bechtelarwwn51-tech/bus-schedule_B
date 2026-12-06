@@ -170,7 +170,7 @@ def import_rows(conn: sqlite3.Connection, route_id: str, rows: list[tuple[int, d
         )
         if invalidate_forecast:
             # 手動匯入新資料時，舊的預測結果立即作廢重算；背景蒐集則由背景執行緒平滑更新快取
-            conn.execute("DELETE FROM forecasts WHERE route_id = ?", (route_id,))
+            conn.execute("DELETE FROM forecast_packs WHERE route_id = ?", (route_id,))
             conn.execute("DELETE FROM forecast_meta WHERE route_id = ?", (route_id,))
 
     return {

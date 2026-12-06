@@ -987,15 +987,15 @@ async function tabForecast(body, route, st, seq, prefetched = null) {
     const hintEl = body.querySelector("#fc-hint");
     if (hintEl) {
       hintEl.textContent =
-        "預測方法：同一日期類型、同一時段，取最近的資料（平日 20 天、週六日各 6 天）做加權平均（越近權重越高），再加上線性趨勢，兩者各占一半。" +
+        "預測方法：依公車到站時間每 15 分鐘一格，同一日期類型、同一時段取最近的資料（平日 20 天、週六日各 6 天）做加權平均（越近權重越高）再加上線性趨勢，兩者各占一半；最後與前後兩格做 1:2:1 加權平滑，避免班次多寡造成鋸齒。" +
         (d.is_net_flow ? "此路線資料來自車上即時人數（RemainingNum），「離站時車上人數」為實際觀測值，上下車為相鄰站人數差換算之淨值。" : "淡色帶是約 80% 的預測區間，灰點是過去每天的實際上車人數。");
     }
 
     const note = body.querySelector("#fc-note");
     if (note) {
       note.replaceChildren(h(d.dates_used.length
-        ? `<p class="muted">${esc(d.stop_name)}｜${d.day_type_label}｜使用 ${d.dates_used.length} 天資料（${d.dates_used[0]} ～ ${d.dates_used.at(-1)}）｜單位：每 30 分鐘人數</p>` +
-          (d.anomaly?.some(Boolean) ? `<div class="msg warn">數據異常時段：${esc(anomalyText(d.slots, d.anomaly))}。這段時間所有${d.day_type_label}都沒有有效的車上人數（來源斷訊），圖中灰底區塊為前後時段內插的估計值；之後有正常資料的${d.day_type_label}入庫後會自動改用實測值。</div>` : "")
+        ? `<p class="muted">${esc(d.stop_name)}｜${d.day_type_label}｜使用 ${d.dates_used.length} 天資料（${d.dates_used[0]} ～ ${d.dates_used.at(-1)}）｜單位：每 ${d.slot_minutes || 30} 分鐘人數（已做前後時段平滑）</p>` +
+          (d.anomaly?.some(Boolean) ? `<div class="msg warn">數據異常時段：${esc(anomalyText(d.slots, d.anomaly, d.slot_minutes))}。這段時間所有${d.day_type_label}都沒有有效的車上人數（來源斷訊），圖中灰底區塊為前後時段內插的估計值；之後有正常資料的${d.day_type_label}入庫後會自動改用實測值。</div>` : "")
         : `<div class="msg warn">這條路線還沒有${d.day_type_label}的完跑資料，預測值暫時為 0。請等待自動蒐集完跑入庫，或到「資料」分頁上傳。</div>`));
     }
     if (!chart) return;
@@ -1017,14 +1017,19 @@ async function tabForecast(body, route, st, seq, prefetched = null) {
         ...chartBase().tooltip,
         formatter: (ps) => {
           const i = ps[0].dataIndex;
-          let s = `<b>${d.slots[i]}</b><br>${bLabel}：${fmt(d.boarding[i], 1)}（${fmt(d.boarding_lo[i], 1)}～${fmt(d.boarding_hi[i], 1)}）<br>${aLabel}：${fmt(d.alighting[i], 1)}`;
+          let s = `<b>抵達本站 ${d.slots[i]}</b>｜起站約 ${esc(d.departure_time?.[i] ?? "—")} 發車` +
+            (d.travel_minutes?.[i] ? `（行駛約 ${fmt(d.travel_minutes[i], 0)} 分）` : "") + `<br>${bLabel}：${fmt(d.boarding[i], 1)}（${fmt(d.boarding_lo[i], 1)}～${fmt(d.boarding_hi[i], 1)}）<br>${aLabel}：${fmt(d.alighting[i], 1)}`;
           if (st.showOnboard) s += `<br>離站時車上：<b>${fmt(d.onboard[i], 1)}</b>`;
           if (d.anomaly?.[i]) s += anomalyLine();
           return s;
         },
       },
-      xAxis: axisStyle({ type: "category", data: d.slots, boundaryGap: false, name: "時段", nameLocation: "middle", nameGap: 32, splitLine: { show: false } }),
-      yAxis: axisStyle({ type: "value", name: "人數（每 30 分鐘）", min: 0 }),
+      grid: { ...chartBase().grid, top: 84 },
+      xAxis: [
+        axisStyle({ type: "category", data: d.slots, boundaryGap: false, name: "抵達本站時間", nameLocation: "middle", nameGap: 32, splitLine: { show: false } }),
+        topTimeAxis(d.departure_time || d.slots, "起站發車時間", { boundaryGap: false }),
+      ],
+      yAxis: axisStyle({ type: "value", name: `人數（每 ${d.slot_minutes || 30} 分鐘）`, min: 0, nameLocation: "middle", nameRotate: 90, nameGap: 36 }),
       series,
     }, true);
   };
@@ -1044,6 +1049,17 @@ async function tabForecast(body, route, st, seq, prefetched = null) {
   await draw();
 }
 
+// ---------- 第二條時間線（上方時間軸）----------
+
+/* 上方第二條時間軸：labels 是每個時段對應的另一個時間（發車 ↔ 抵達） */
+function topTimeAxis(labels, name, { boundaryGap = true, show = true, fontSize = 11 } = {}) {
+  return axisStyle({
+    type: "category", position: "top", data: labels, boundaryGap,
+    name, nameLocation: "end", nameGap: 8, nameTextStyle: { color: css("--muted"), fontSize: 11, align: "right", verticalAlign: "bottom", padding: [0, 0, 18, 0] },
+    axisLabel: { color: css("--muted"), fontSize, show }, axisTick: { show }, splitLine: { show: false },
+  });
+}
+
 // ---------- 數據異常標記（所有同類型日期在該時段都缺有效人數，數值為前後時段內插） ----------
 
 const ANOMALY_TIP = "數據異常：所有同類型日期在此時段都缺有效人數，數值為前後時段內插估計";
@@ -1060,11 +1076,11 @@ function anomalyRuns(flags) {
   return runs;
 }
 
-/* 時段標籤列成文字，例如「17:30～18:59」 */
-function anomalyText(labels, flags) {
+/* 時段標籤列成文字，例如「17:30～18:29」 */
+function anomalyText(labels, flags, slotMin = 15) {
   return anomalyRuns(flags).map(([a, b]) => {
     const [hh, mm] = labels[b].split(":").map(Number);
-    const end = hh * 60 + mm + 29;
+    const end = hh * 60 + mm + slotMin - 1;
     return `${labels[a]}～${String(Math.floor(end / 60) % 24).padStart(2, "0")}:${String(end % 60).padStart(2, "0")}`;
   }).join("、");
 }
@@ -1125,7 +1141,7 @@ function intervalOption(d, { compact = false } = {}) {
 
   return {
     ...chartBase(),
-    grid: compact ? { ...GRID_X, top: 52, bottom: 24 } : chartBase().grid,
+    grid: compact ? { ...GRID_X, top: 76, bottom: 24 } : { ...chartBase().grid, top: 84 },
     legend: { ...chartBase().legend, data: legendItems },
     tooltip: {
       ...chartBase().tooltip,
@@ -1134,12 +1150,16 @@ function intervalOption(d, { compact = false } = {}) {
         const actLine = s.actual_headway != null
           ? `<br>${esc(actName)}：<b>${fmt(s.actual_headway, 1)} 分</b>（每小時 ${fmt(s.actual_trips_per_hour, 1)} 班）`
           : "";
-        return `<b>${s.label}</b>｜${s.feasible ? "可行" : "車輛不足"}<br>尖峰載客：${fmt(s.peak_load_per_hour)} 人/時（${esc(s.peak_stop_name)}）<br>可行區間：${fmt(s.min_headway, 1)}～${fmt(s.max_headway, 1)} 分${actLine}<br>推薦班距：<b>${s.recommended} 分</b>（每小時 ${fmt(s.trips_per_hour, 1)} 班）` + (s.anomaly ? anomalyLine() : "");
+        return `<b>${s.label} 起站發車</b>｜${s.feasible ? "可行" : "車輛不足"}` +
+          (s.peak_arrival ? `<br>預計 ${esc(s.peak_arrival)} 抵達最擠站（${esc(s.peak_stop_name)}，行駛約 ${fmt(s.peak_travel_minutes, 0)} 分）` : "") + `<br>尖峰載客：${fmt(s.peak_load_per_hour)} 人/時（${esc(s.peak_stop_name)}）<br>單程行駛：${fmt(s.one_way_minutes, 0)} 分（${esc(s.run_time_source || "路線設定")}）<br>可行區間：${fmt(s.min_headway, 1)}～${fmt(s.max_headway, 1)} 分${actLine}<br>推薦班距：<b>${s.recommended} 分</b>（每小時 ${fmt(s.trips_per_hour, 1)} 班）` + (s.anomaly ? anomalyLine() : "");
       },
     },
-    xAxis: axisStyle({ type: "category", data: labels, boundaryGap: true, splitLine: { show: false },
-      ...(compact ? { axisLabel: { show: false }, axisTick: { show: false } } : { name: "時段", nameLocation: "middle", nameGap: 32 }) }),
-    yAxis: axisStyle({ type: "value", name: "班距（分鐘）", min: 0, max: yMax }),
+    xAxis: [
+      axisStyle({ type: "category", data: labels, boundaryGap: true, splitLine: { show: false },
+        ...(compact ? { axisLabel: { show: false }, axisTick: { show: false } } : { name: "起站發車時間", nameLocation: "middle", nameGap: 32 }) }),
+      topTimeAxis(d.slots.map((s) => s.peak_arrival || s.label), "預計抵達最擠站"),
+    ],
+    yAxis: axisStyle({ type: "value", name: "班距（分鐘）", min: 0, max: yMax, nameLocation: "middle", nameRotate: 90, nameGap: 36 }),
     series,
   };
 }
@@ -1188,7 +1208,8 @@ async function tabInterval(body, route, st, seq, prefetched = null) {
     <details class="card">
       <summary><b>計算方式</b></summary>
       <ul class="muted" style="margin:0;padding-left:20px">
-        <li>來回一趟時間 ＝ 單程 × 2 ＋ 端點休息 × 2 ＝ <span class="mono" id="cycle"></span> 分鐘</li>
+        <li>時段以「班次從起站發車的時間」每 15 分鐘一格：某時段的載客量＝這段時間發出的車，沿途最擠那一站的車上人數，已含行駛到該站所需時間</li>
+        <li>來回一趟時間 ＝ 單程 × 2 ＋ 端點休息 × 2；單程時間優先取該時段前後 30 分鐘內實際跑完全程的班次中位數，不足 3 班改用全日中位數，再沒有才用路線設定值：<span id="cycle"></span></li>
         <li>最短班距 ＝ 來回一趟時間 ÷ 可用車輛數</li>
         <li>最長班距 ＝ min（60 × 每車可載人數 × 目標滿載率 ÷ 每小時尖峰載客量，最長班距上限）</li>
         <li>推薦班距：在區間內取 5、6、8、10、12、15、20、30 分這類好記的值，並讓相鄰時段的班距最多差 2 倍</li>
@@ -1229,13 +1250,18 @@ async function tabInterval(body, route, st, seq, prefetched = null) {
 
     const sm = d.summary;
     const cycleEl = body.querySelector("#cycle");
-    if (cycleEl) cycleEl.textContent = d.cycle_minutes;
+    if (cycleEl) {
+      const rt = d.run_time || {};
+      cycleEl.textContent = rt.median_one_way != null
+        ? `實測單程 ${fmt(rt.min_one_way, 0)}～${fmt(rt.max_one_way, 0)} 分（全日中位數 ${fmt(rt.median_one_way, 0)} 分，${rt.trips} 班完整班次；路線設定 ${rt.param_one_way} 分）`
+        : `尚無完整班次，使用路線設定單程 ${rt.param_one_way ?? d.params.one_way_minutes} 分（來回 ${d.cycle_minutes} 分）`;
+    }
     const noteEl = body.querySelector("#iv-note");
     if (noteEl) {
       noteEl.replaceChildren(h((d.has_data
         ? `<p class="muted">${d.day_type_label}｜預測使用 ${d.dates_used.length} 天資料（${d.dates_used[0]} ～ ${d.dates_used.at(-1)}）｜現行班距對照：<b>${esc(d.ref_date ? `${d.ref_date} 單日實際` : "同類型日各時段平均")}</b></p>`
         : `<div class="msg warn">沒有${d.day_type_label}的資料，所以全天都只套用最長班距 ${d.params.max_headway_minutes} 分鐘。</div>`) +
-        (d.anomaly_slots?.length ? `<div class="msg warn">數據異常時段：${esc(anomalyText(d.slots.map((s) => s.label), d.slots.map((s) => s.anomaly)))}（灰底）。這段時間所有${d.day_type_label}都缺有效人數，推薦班距是用前後時段內插的估計人數算出來的。</div>` : "")));
+        (d.anomaly_slots?.length ? `<div class="msg warn">數據異常時段：${esc(anomalyText(d.slots.map((s) => s.label), d.slots.map((s) => s.anomaly), d.slot_minutes))}（灰底）。這段時間所有${d.day_type_label}都缺有效人數，推薦班距是用前後時段內插的估計人數算出來的。</div>` : "")));
     }
     const statsEl = body.querySelector("#iv-stats");
     if (statsEl) {
@@ -1280,6 +1306,8 @@ async function tabInterval(body, route, st, seq, prefetched = null) {
         <td class="mono">${s.label}</td>
         <td class="num">${fmt(s.peak_load_per_hour)}</td>
         <td>${esc(s.peak_stop_name)}</td>
+        <td class="mono">${esc(s.peak_arrival || "—")}</td>
+        <td class="num" title="${esc(s.run_time_source || "")}">${fmt(s.one_way_minutes, 0)}${s.run_time_source && s.run_time_source !== "實測" ? `<span class="muted">*</span>` : ""}</td>
         <td class="num">${fmt(s.min_headway, 1)}</td>
         <td class="num">${fmt(s.max_headway, 1)}</td>
         <td class="num">${s.actual_headway != null ? fmt(s.actual_headway, 1) : "—"}</td>
@@ -1291,7 +1319,7 @@ async function tabInterval(body, route, st, seq, prefetched = null) {
     const tblEl = body.querySelector("#iv-table");
     if (tblEl) {
       tblEl.replaceChildren(h(`<table>
-        <tr><th>時段</th><th class="num">尖峰載客（人/時）</th><th>最擠的站</th><th class="num">最短班距</th><th class="num">最長班距</th><th class="num">現行班距</th><th class="num">推薦班距</th><th class="num">推薦班次/時</th><th class="num">預估滿載率</th><th>狀態</th></tr>${rows}</table>`));
+        <tr><th>發車時段</th><th class="num">尖峰載客（人/時）</th><th>最擠的站</th><th title="這個時段發的車預計抵達最擠那一站的時間">預計抵達最擠站</th><th class="num" title="* 表示該時段實測班次不足，改用全日中位數或路線設定值">單程（分）</th><th class="num">最短班距</th><th class="num">最長班距</th><th class="num">現行班距</th><th class="num">推薦班距</th><th class="num">推薦班次/時</th><th class="num">預估滿載率</th><th>狀態</th></tr>${rows}</table>`));
     }
 
     if (chart) chart.setOption(intervalOption(d), true);
@@ -1331,12 +1359,12 @@ async function tabOverview(body, route, st, seq, prefetched = null) {
     <div class="card">
       <div class="spread">
         <div class="field">日期類型${segHTML("day", DAY_TYPES, st.dayType)}</div>
-        <p class="hint">滑鼠移到任一張圖，所有圖會對齊同一個時段</p>
+        <p class="hint">下方時間軸是起站發車時間，上方是預計抵達時間（排班圖：抵達最擠站；各站圖：抵達本站）。滑鼠移到任一張圖，所有圖會對齊同一個發車時段</p>
       </div>
       <div id="ov-note"></div>
       <div>
         <h3>排班區間與推薦班距</h3>
-        <div id="ov-interval" class="chart" style="height:300px"></div>
+        <div id="ov-interval" class="chart" style="height:324px"></div>
       </div>
       <div>
         <h3>推薦每小時班次</h3>
@@ -1352,7 +1380,7 @@ async function tabOverview(body, route, st, seq, prefetched = null) {
             <span class="chip"><b style="color:var(--muted);opacity:.5">▇</b> 數據異常（內插估計）</span>
           </div>
         </div>
-        <p class="hint">每站的縱軸刻度相同，可以直接比較各站人數。排班看的是「全線最擠那一站的車上人數」，所以班次會跟著橘色底那幾段的曲線高低變化。</p>
+        <p class="hint">這裡的時間軸是「班次從起站發車的時間」：例如 17:00 那一格，是 17:00～17:14 發出的車開到各站時的人數（已含行駛時間），所以和上方排班同一條時間軸。每站的縱軸刻度相同；排班看的是「全線最擠那一站的車上人數」，班次會跟著橘色底那幾段的曲線高低變化。</p>
         <div id="ov-stops"></div>
       </div>
     </div>
@@ -1379,7 +1407,7 @@ async function tabOverview(body, route, st, seq, prefetched = null) {
       noteEl.replaceChildren(h((d.has_data
         ? `<p class="muted">${d.day_type_label}｜使用 ${d.dates_used.length} 天資料｜推薦每日 ${d.summary.recommended_trips_per_day} 班（現行平均 ${d.summary.current_trips_per_day ?? "—"} 班）${d.summary.infeasible_slots ? `｜<span style="color:var(--bad)">${d.summary.infeasible_slots} 個時段車輛不足</span>` : ""}</p>`
         : `<div class="msg warn">沒有${d.day_type_label}的資料，請先到「資料」分頁上傳或等待自動蒐集入庫。</div>`) +
-        (d.anomaly_slots?.length ? `<div class="msg warn">數據異常時段：${esc(anomalyText(d.slots.map((s) => s.label), d.slots.map((s) => s.anomaly)))}（灰底，數值為前後時段內插估計）</div>` : "")));
+        (d.anomaly_slots?.length ? `<div class="msg warn">數據異常時段：${esc(anomalyText(d.slots.map((s) => s.label), d.slots.map((s) => s.anomaly), d.slot_minutes))}（灰底，數值為前後時段內插估計）</div>` : "")));
     }
 
     const stopsEl = body.querySelector("#ov-stops");
@@ -1387,7 +1415,7 @@ async function tabOverview(body, route, st, seq, prefetched = null) {
     stopsEl.replaceChildren(...curves.stops.map((s, i) => {
       const el = document.createElement("div");
       el.className = "chart";
-      el.style.height = (i === curves.stops.length - 1 ? 150 : 112) + "px";
+      el.style.height = (i === curves.stops.length - 1 ? 166 : 128) + "px";
       return el;
     }));
 
@@ -1424,19 +1452,22 @@ async function tabOverview(body, route, st, seq, prefetched = null) {
       linked.push(c);
       c.setOption({
         textStyle: { fontFamily: css("--f-body"), color: ink },
-        grid: { ...GRID_X, top: 24, bottom: last ? 40 : 8 },
-        title: { text: `${s.seq}. ${s.stop_name}`, left: GRID_X.left + 4, top: 2, textStyle: { fontSize: 13, fontWeight: 700, color: ink } },
+        grid: { ...GRID_X, top: 40, bottom: last ? 40 : 8 },
+        title: { text: `${s.seq}. ${s.stop_name}`, left: GRID_X.left + 4, top: 0, textStyle: { fontSize: 13, fontWeight: 700, color: ink } },
         tooltip: {
           ...chartBase().tooltip,
           formatter: (ps) => {
             const k = ps[0].dataIndex, slot = d.slots[k];
-            return `<b>${labels[k]}｜${esc(s.stop_name)}</b><br>預測上車：${fmt(s.boarding[k], 1)}<br>離站時車上：${fmt(s.onboard[k], 1)}` +
+            return `<b>${labels[k]} 起站發車 → 約 ${esc(s.other_time?.[k] ?? "—")} 抵達 ${esc(s.stop_name)}</b><br>預測上車：${fmt(s.boarding[k], 1)}<br>離站時車上：${fmt(s.onboard[k], 1)}` +
               (slot.peak_stop_seq === s.seq ? `<br><span style="color:${accent}">全線最擠的站，決定這個時段的班距</span>` : "") +
               (slot.anomaly ? anomalyLine() : "");
           },
         },
-        xAxis: axisStyle({ type: "category", data: labels, boundaryGap: true, splitLine: { show: false },
-          ...(last ? { name: "時段", nameLocation: "middle", nameGap: 28 } : hiddenX) }),
+        xAxis: [
+          axisStyle({ type: "category", data: labels, boundaryGap: true, splitLine: { show: false },
+            ...(last ? { name: "起站發車時間", nameLocation: "middle", nameGap: 28 } : hiddenX) }),
+          topTimeAxis(s.other_time || labels, "抵達本站", { fontSize: 10 }),
+        ],
         yAxis: axisStyle({ type: "value", min: 0, max: yMax, splitNumber: 2, axisLabel: { color: muted, fontSize: 11 } }),
         series: [
           { name: "_peak", type: "bar", barWidth: "100%", silent: true, tooltip: { show: false },
@@ -1532,7 +1563,20 @@ async function tabSchedule(body, route, st, seq, prefetched = null) {
     if (seq !== navSeq || myId !== drawId || !body.isConnected) return;
     const csvEl = body.querySelector("#tt-csv");
     if (csvEl) csvEl.href = `/api/plans/${st.planId}/timetable.csv?day_type=${st.ttDay}`;
-    const hours = t.by_hour.map((r) => `<div class="hr"><div class="h">${r.hour}</div><div class="m">${r.minutes.map((m) => `<span>${m}</span>`).join("")}</div></div>`).join("");
+    const hourRows = (byHour) => byHour.map((r) => `<div class="hr"><div class="h">${r.hour}</div><div class="m">${r.minutes.map((m) => `<span>${m}</span>`).join("")}</div></div>`).join("");
+    const hours = hourRows(t.by_hour);
+    // 預計抵達某站：取各班次在該站的預估時刻，依時間排序後按小時分組（凌晨 00～03 點排在 23 點之後）
+    const arrivalByHour = (idx) => {
+      const mins = t.trips.map((row) => { const [hh, mm] = row[idx].split(":").map(Number); return (hh < 4 ? hh + 24 : hh) * 60 + mm; }).sort((a, b) => a - b);
+      const groups = new Map();
+      mins.forEach((m) => {
+        const hh = String(Math.floor(m / 60) % 24).padStart(2, "0");
+        if (!groups.has(hh)) groups.set(hh, []);
+        groups.get(hh).push(String(m % 60).padStart(2, "0"));
+      });
+      return [...groups].map(([hour, minutes]) => ({ hour, minutes }));
+    };
+    if (st.ttArrStop == null || st.ttArrStop >= t.stops.length) st.ttArrStop = t.stops.length - 1;
     const trips = t.trips.map((row, i) => `<tr><td class="num">${i + 1}</td>${row.map((x) => `<td class="num">${x}</td>`).join("")}</tr>`).join("");
     const ttBody = body.querySelector("#tt-body");
     if (ttBody) {
@@ -1541,13 +1585,29 @@ async function tabSchedule(body, route, st, seq, prefetched = null) {
           <div><h2>方案 #${t.plan_id}｜${t.day_type_label}班表</h2>
             <p class="muted">${esc(t.first_stop)} 發車，往 ${esc(t.last_stop)}｜共 ${t.trip_count} 班｜<span class="pill ${STATUS_CLASS[t.status] || "muted"}">${esc(t.status)}</span></p></div>
         </div>
-        <div class="table-wrap timetable">${hours}</div>
-        <details><summary class="muted">各站預估到站時間（依單程時間平均分配）</summary>
+        <div class="grid-2">
+          <div style="display:flex;flex-direction:column;gap:8px;min-width:0">
+            <div class="spread"><b>起站發車時間</b><span class="hint">${esc(t.first_stop)}</span></div>
+            <div class="table-wrap timetable">${hours}</div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px;min-width:0">
+            <div class="spread"><b>預計抵達時間</b>
+              <select id="tt-arr-stop">${t.stops.map((name, i) => `<option value="${i}" ${i === st.ttArrStop ? "selected" : ""}>${i + 1}. ${esc(name)}</option>`).join("")}</select>
+            </div>
+            <div class="table-wrap timetable" id="tt-arr"></div>
+          </div>
+        </div>
+        <p class="hint">預計抵達時間依${esc(t.travel_source || "單程時間按站序平均分配")}推算${t.travel_source === "實測行駛時間" ? "（各時段分別計算，尖峰較慢、離峰較快）" : "；重新存一次方案即可改用實測行駛時間"}。</p>
+        <details><summary class="muted">各站預估到站時間（${esc(t.travel_source || "依單程時間平均分配")}）</summary>
           <div class="table-wrap scroll-y" style="margin-top:10px"><table>
             <tr><th class="num">班次</th>${t.stops.map((s) => `<th class="num">${esc(s)}</th>`).join("")}</tr>${trips}
           </table></div>
         </details>
       `));
+      const arrEl = ttBody.querySelector("#tt-arr");
+      const drawArr = () => { if (arrEl) arrEl.replaceChildren(h(hourRows(arrivalByHour(st.ttArrStop)))); };
+      drawArr();
+      ttBody.querySelector("#tt-arr-stop")?.addEventListener("change", (e) => { st.ttArrStop = Number(e.target.value); drawArr(); });
     }
   };
   onSeg(body, "tt", (v) => {

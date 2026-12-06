@@ -417,19 +417,14 @@ CREATE INDEX IF NOT EXISTS idx_records_date_source ON records(service_date, sour
 CREATE INDEX IF NOT EXISTS idx_records_route_stop_date ON records(route_id, stop_seq, service_date);
 
 -- D3 預測結果
-CREATE TABLE IF NOT EXISTS forecasts (
+CREATE TABLE IF NOT EXISTS forecast_packs (
+    -- 每站一列，80 個時段的預測值打包成 JSON（Turso 依「列數」計費，一站一列比一時段一列少 80 倍讀寫）
     route_id    TEXT NOT NULL REFERENCES routes(route_id) ON DELETE CASCADE,
     day_type    TEXT NOT NULL,
+    basis       TEXT NOT NULL,      -- arrival：依到站時間歸時段；departure：平移成起站發車時間（排班用）
     stop_seq    INTEGER NOT NULL,
-    slot        INTEGER NOT NULL,
-    boarding    REAL NOT NULL,
-    boarding_lo REAL NOT NULL,
-    boarding_hi REAL NOT NULL,
-    alighting   REAL NOT NULL,
-    onboard     REAL NOT NULL,
-    onboard_hi  REAL NOT NULL,
-    anomaly     INTEGER NOT NULL DEFAULT 0,   -- 1 = 所有同類型日期在此時段都缺有效人數，數值為前後時段內插
-    PRIMARY KEY (route_id, day_type, stop_seq, slot)
+    payload     TEXT NOT NULL,      -- {"boarding": [...], "boarding_lo", "boarding_hi", "alighting", "onboard", "onboard_hi", "anomaly", "travel_min"}
+    PRIMARY KEY (route_id, day_type, basis, stop_seq)
 );
 
 CREATE TABLE IF NOT EXISTS forecast_meta (
@@ -437,6 +432,7 @@ CREATE TABLE IF NOT EXISTS forecast_meta (
     day_type    TEXT NOT NULL,
     dates_used  TEXT NOT NULL,       -- JSON 陣列
     computed_at TEXT NOT NULL DEFAULT (datetime('now', '+8 hours')),
+    dirty       INTEGER NOT NULL DEFAULT 0,   -- 1 = 計算後又有新班次入庫，待重算（開頁面滿 60 分鐘或夜間收班時才重算）
     PRIMARY KEY (route_id, day_type)
 );
 
@@ -490,11 +486,12 @@ def init_db() -> None:
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(records)").fetchall()}
             if "quality" not in cols:
                 conn.execute("ALTER TABLE records ADD COLUMN quality INTEGER NOT NULL DEFAULT 1")
-            fc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(forecasts)").fetchall()}
-            if "anomaly" not in fc_cols:
-                conn.execute("ALTER TABLE forecasts ADD COLUMN anomaly INTEGER NOT NULL DEFAULT 0")
-                # 舊快取沒有異常標記且用舊算法，清空讓各路線下次開啟時重算（僅預測快取，不動原始紀錄）
-                conn.execute("DELETE FROM forecasts")
+            # 預測快取改為每站一列（forecast_packs）：舊的逐時段 forecasts 表直接丟掉，各路線下次開啟時自動重算
+            # 只動預測快取，不動原始上下車紀錄與排班方案
+            conn.execute("DROP TABLE IF EXISTS forecasts")
+            meta_cols = {r["name"] for r in conn.execute("PRAGMA table_info(forecast_meta)").fetchall()}
+            if "dirty" not in meta_cols:
+                conn.execute("ALTER TABLE forecast_meta ADD COLUMN dirty INTEGER NOT NULL DEFAULT 0")
                 conn.execute("DELETE FROM forecast_meta")
     finally:
         conn.close()

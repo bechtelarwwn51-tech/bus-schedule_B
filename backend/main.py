@@ -203,7 +203,9 @@ async def upload_records_csv(route_id: str, request: Request):
     rows, missing = importer.parse_csv(text)
     if missing:
         raise HTTPException(400, f"CSV 缺少欄位：{', '.join(missing)}")
-    return run(importer.import_rows, route_id, rows)
+    res = run(importer.import_rows, route_id, rows)
+    schedule.clear_cache(route_id)
+    return res
 
 
 @app.post("/api/v1/routes/{route_id}/records", dependencies=[Depends(auth.require_admin)],
@@ -211,7 +213,9 @@ async def upload_records_csv(route_id: str, request: Request):
 def ingest_records(route_id: str, rows: list[dict[str, Any]] = Body(..., description="欄位與 records.csv 相同")):
     """給資料蒐集系統呼叫的 API：一次傳入多筆上下車紀錄（JSON 陣列）"""
     numbered = [(i, {k: ("" if v is None else str(v)) for k, v in r.items()}) for i, r in enumerate(rows, start=1)]
-    return run(importer.import_rows, route_id, numbered)
+    res = run(importer.import_rows, route_id, numbered)
+    schedule.clear_cache(route_id)
+    return res
 
 
 @app.get("/api/routes/{route_id}/records/summary", tags=["2.0 匯入上下車紀錄"])

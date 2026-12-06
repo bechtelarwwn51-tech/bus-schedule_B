@@ -21,7 +21,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from .db import batch_queries, db_mode, get_conn
-from .forecast import compute_forecast
+from .forecast import mark_dirty, refresh_dirty
 from .importer import import_rows
 from .repo import NotFound
 from .timeslots import day_type_of
@@ -667,8 +667,11 @@ class BusCollector:
                         if self._save_trip_if_complete(conn, route_id, ctx, trip, touched):
                             saved += 1
                         conn.execute("DELETE FROM live_trips WHERE route_id = ? AND bus_id = ?", (route_id, r["bus_id"]))
-        for rid, dt in touched:
-            compute_forecast(conn, rid, dt)
+        with conn:
+            for rid, dt in touched:
+                mark_dirty(conn, rid, dt)
+        # 夜間收班時段：把白天累積待重算的預測一次算完，隔天開頁面直接讀快取
+        refresh_dirty(conn)
         return saved
 
     def _process_events(self, conn, sources: list[Any], events: list[dict[str, Any]], now: datetime) -> int:
@@ -851,9 +854,11 @@ class BusCollector:
                     dirty_rows,
                 )
 
-        # 有新班次入庫時，直接在背景執行緒把預測預熱更新好，前端點開即可秒讀
-        for rid, dt_type in touched:
-            compute_forecast(conn, rid, dt_type)
+        # 有新班次入庫時只標記「待重算」：重算整條路線很耗 Turso 讀寫額度，
+        # 改成有人開頁面且距上次計算滿 60 分鐘、或夜間收班時才重算
+        with conn:
+            for rid, dt_type in touched:
+                mark_dirty(conn, rid, dt_type)
 
         return saved_count
 

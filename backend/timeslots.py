@@ -3,8 +3,8 @@ from datetime import date
 
 DAY_START = 5 * 60        # 05:00 開始
 DAY_END = 25 * 60         # 隔天 01:00 結束（凌晨時間以 24:00 之後計）
-SLOT_MIN = 30             # 每 30 分鐘一個時段
-SLOT_COUNT = (DAY_END - DAY_START) // SLOT_MIN   # 40 個時段
+SLOT_MIN = 15             # 每 15 分鐘一個時段
+SLOT_COUNT = (DAY_END - DAY_START) // SLOT_MIN   # 80 個時段
 
 DAY_TYPES = {"weekday": "平日", "saturday": "週六", "sunday": "週日"}
 

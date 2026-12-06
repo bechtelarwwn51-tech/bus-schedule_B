@@ -42,7 +42,7 @@ backend/
   schedule.py    4.0 計算最佳排班區間、5.0 產生週期班表
   db.py          資料表 D1～D4、蒐集設定表，支援本機 SQLite 與雲端 Turso 雙模式
   models.py      route.json 格式
-  timeslots.py   時段（05:30～23:00，每 30 分鐘）與日期類型
+  timeslots.py   時段（05:00～隔天 01:00，每 15 分鐘）與日期類型
   demo.py        載入範例資料
 frontend/        網頁（HTML、CSS、JavaScript、ECharts）
 sample_data/     範例路線與假資料

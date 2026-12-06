@@ -1,19 +1,22 @@
 """計算最佳排班區間（DFD 4.0）與產生週期班表（DFD 5.0）
 
-4.1 找出各時段全線最擠那一站的載客量（用 80% 預測區間的上緣，比較保守）
-4.2 最短班距 = 來回一趟時間（含兩端休息）÷ 可用車數
+4.1 以「班次起站發車時間」為時段基準（已含行駛時間），找出該時段發出的車沿途最擠那一站的載客量
+    （用 80% 預測區間的上緣，比較保守）
+4.2 最短班距 = 來回一趟時間（含兩端休息）÷ 可用車數；單程時間優先用該時段實測行駛時間
 4.3 最長班距 = min（60 × 座位數 × 目標滿載率 ÷ 每小時尖峰載客量，最長班距上限）
 4.4 在區間內選好記的班距；最短 > 最長時標示「車輛不足」
 """
 from datetime import datetime
+from statistics import median
 import csv
 import io
 import json
 import math
 import sqlite3
+import time
 
 from .db import batch_queries
-from .forecast import _flag, load_forecast, route_curves
+from .forecast import _flag, _travel, load_forecast, route_curves
 from .repo import NotFound, get_route
 from .timeslots import (
     DAY_END, DAY_START, DAY_TYPES, SLOT_COUNT, SLOT_MIN,
@@ -35,22 +38,27 @@ def _nice_at_most(limit: float, floor: float, policy: int) -> int | None:
 def compute_interval(conn: sqlite3.Connection, route_id: str, day_type: str,
                      route_in: dict | None = None,
                      preloaded: tuple[list[str], dict] | None = None,
-                     ref_date: str | None = None) -> dict:
+                     ref_date: str | None = None, include_travel: bool = False) -> dict:
     check_day_type(day_type)
     route = route_in if route_in is not None else get_route(conn, route_id)
     p = route["params"]
     stops = {s["seq"]: s["stop_name"] for s in route["stops"]}
-    dates, fc = preloaded if preloaded is not None else load_forecast(conn, route_id, day_type)
-    actual_info = _compute_actual_schedule(conn, route_id, dates, ref_date)
+    dates, fc = preloaded if preloaded is not None else load_forecast(conn, route_id, day_type, "departure")
+    actual_info = _cached(("actual", route_id, tuple(dates), ref_date),
+                          lambda: _compute_actual_schedule(conn, route_id, dates, ref_date))
+    run = _cached(("run", route_id, tuple(dates), route["stops"][-1]["seq"], p["one_way_minutes"]),
+                  lambda: _measured_run_times(conn, route_id, dates, route["stops"][-1]["seq"], p["one_way_minutes"]))
 
     cycle = 2 * p["one_way_minutes"] + 2 * p["layover_minutes"]
-    min_hw = cycle / p["fleet_size"]
     per_trip = p["seat_capacity"] * p["target_load_factor"]
     policy = p["max_headway_minutes"]
     per_hour = 60 / SLOT_MIN
 
     slots = []
     for i in range(SLOT_COUNT):
+        one_way, run_src = run["slots"][i]
+        slot_cycle = 2 * one_way + 2 * p["layover_minutes"]
+        min_hw = slot_cycle / p["fleet_size"]
         peak_seq, peak = max(((seq, rows[i]["onboard_hi"]) for seq, rows in fc.items()), key=lambda x: x[1])
         peak_hour = peak * per_hour
         demand_hw = 60 * per_trip / peak_hour if peak_hour > 0 else math.inf
@@ -65,17 +73,23 @@ def compute_interval(conn: sqlite3.Connection, route_id: str, day_type: str,
         act_slot = actual_info["slot_stats"][i]
         slots.append({
             "slot": i, "label": slot_labels()[i],
+            "one_way_minutes": round(one_way, 1), "run_time_source": run_src,
+            "cycle_minutes": round(slot_cycle, 1),
             "peak_load_per_hour": round(peak_hour, 1),
             "peak_stop_seq": peak_seq, "peak_stop_name": stops[peak_seq],
+            # 第二條時間線：這個時段發的車，預計抵達最擠那一站的時間
+            "peak_travel_minutes": round(_travel(fc[peak_seq][i]), 1),
+            "peak_arrival": fmt_minutes(round(DAY_START + i * SLOT_MIN + _travel(fc[peak_seq][i]))),
             "min_headway": round(min_hw, 1),
             "max_headway": round(max_hw, 1),
             "recommended": rec,
             "actual_headway": act_slot["headway"],
             "actual_trips_per_hour": act_slot["trips_per_hour"],
             "feasible": feasible,
-            "anomaly": any(_flag(rows[i]) for rows in fc.values()),
+            # 決定這個時段班距的那一站（最擠的站）用的是內插估計值時才標異常
+            "anomaly": _flag(fc[peak_seq][i]),
             # 車輛不足時：要讓班距縮到最長班距以內，需要再加幾輛車
-            "extra_vehicles": 0 if feasible else max(1, math.ceil(cycle / max_hw) - p["fleet_size"]),
+            "extra_vehicles": 0 if feasible else max(1, math.ceil(slot_cycle / max_hw) - p["fleet_size"]),
         })
 
     # 平滑：相鄰時段的班距最多差 2 倍，避免忽然從 6 分跳到 30 分（只會縮短班距，不會違反上下界）
@@ -84,7 +98,7 @@ def compute_interval(conn: sqlite3.Connection, route_id: str, day_type: str,
             j = i - 1 if order.step == 1 else i + 1
             cur, nb = slots[i], slots[j]
             if cur["feasible"] and cur["recommended"] > 2 * nb["recommended"]:
-                cap = _nice_at_most(2 * nb["recommended"], min_hw, policy)
+                cap = _nice_at_most(2 * nb["recommended"], cur["cycle_minutes"] / p["fleet_size"], policy)
                 if cap is not None:
                     cur["recommended"] = min(cur["recommended"], cap)
 
@@ -99,7 +113,12 @@ def compute_interval(conn: sqlite3.Connection, route_id: str, day_type: str,
     for d_min in departures:
         rec_by_hour.setdefault(d_min // 60, []).append(f"{d_min % 60:02d}")
 
-    return {
+    extra: dict = {}
+    if include_travel and fc:
+        # 存進方案：各時段發車 → 各站的行駛分鐘（依站序），週期班表用來推算各站預估到站時間
+        extra["travel_minutes"] = [[round(_travel(fc[st["seq"]][i])) if st["seq"] in fc else None
+                                    for st in route["stops"]] for i in range(SLOT_COUNT)]
+    return extra | {
         "route_id": route_id,
         "day_type": day_type,
         "day_type_label": DAY_TYPES[day_type],
@@ -109,6 +128,9 @@ def compute_interval(conn: sqlite3.Connection, route_id: str, day_type: str,
         "ref_date": actual_info["ref_date"],
         "params": p,
         "cycle_minutes": cycle,
+        "run_time": run["summary"],
+        "slot_minutes": SLOT_MIN,
+        "day_start": DAY_START,
         "slots": slots,
         "first_stop": route["stops"][0]["stop_name"],
         "last_stop": route["stops"][-1]["stop_name"],
@@ -126,6 +148,94 @@ def compute_interval(conn: sqlite3.Connection, route_id: str, day_type: str,
             "max_extra_vehicles": max([s["extra_vehicles"] or 0 for s in slots] + [0]),
             "first_departure": fmt_minutes(departures[0]) if departures else None,
             "last_departure": fmt_minutes(departures[-1]) if departures else None,
+        },
+    }
+
+
+# 現行班距、實測行駛時間都要掃描整段歷史紀錄；結果只隨資料變動，在伺服器記憶體保留 60 分鐘
+# （與預測重算頻率一致），避免每開一次頁面就重掃一次（Turso 依掃描列數計費）
+CACHE_TTL_SEC = 60 * 60
+_cache: dict[tuple, tuple[float, object]] = {}
+
+
+def _cached(key: tuple, fn):
+    now = time.monotonic()
+    hit = _cache.get(key)
+    if hit and now - hit[0] < CACHE_TTL_SEC:
+        return hit[1]
+    val = fn()
+    if len(_cache) > 200:                       # 簡單上限，避免長時間執行後無限成長
+        for k in [k for k, (t, _) in _cache.items() if now - t >= CACHE_TTL_SEC] or list(_cache)[:100]:
+            _cache.pop(k, None)
+    _cache[key] = (now, val)
+    return val
+
+
+def clear_cache(route_id: str | None = None) -> None:
+    for k in [k for k in _cache if route_id is None or k[1] == route_id]:
+        _cache.pop(k, None)
+
+
+RUN_WINDOW_MIN = 30     # 估某時段單程時間時，取發車時間前後 30 分鐘內的完整班次
+RUN_MIN_SAMPLES = 3     # 樣本少於此數就改用全日中位數，再不夠才用路線設定值
+
+
+def _to_service_minutes(iso_str: str) -> float | None:
+    try:
+        dt = datetime.fromisoformat(iso_str)
+    except (TypeError, ValueError):
+        return None
+    mins = dt.hour * 60 + dt.minute + dt.second / 60.0
+    return mins + 24 * 60 if mins < 4 * 60 else mins   # 凌晨跨午夜班次排在當日 24:00 之後
+
+
+def _measured_run_times(conn, route_id: str, dates: list[str], last_seq: int, param_one_way: float) -> dict:
+    """由起訖兩端都有實際觀測（quality > 0）的完整班次，估各發車時段的單程行駛時間（分鐘）"""
+    def fetch(date_filter: str, params: tuple) -> list[tuple[float, float]]:
+        out: list[tuple[float, float]] = []   # (發車分鐘, 單程分鐘)
+        for r in conn.execute(
+            f"SELECT f.arrival_time AS dep, l.arrival_time AS arr FROM records f "
+            f"JOIN records l ON l.route_id = f.route_id AND l.service_date = f.service_date "
+            f"AND l.trip_id = f.trip_id AND l.stop_seq = ? "
+            f"WHERE f.route_id = ? AND f.stop_seq = 1 AND f.quality > 0 AND l.quality > 0 {date_filter}",
+            (last_seq, route_id, *params)).fetchall():
+            dep, arr = _to_service_minutes(r["dep"]), _to_service_minutes(r["arr"])
+            if dep is None or arr is None:
+                continue
+            if arr < dep:
+                arr += 24 * 60
+            if 3 <= arr - dep <= 300:          # 排除明顯異常的紀錄
+                out.append((dep, arr - dep))
+        return out
+
+    samples: list[tuple[float, float]] = []
+    if dates and last_seq > 1:
+        samples = fetch(f"AND f.service_date IN ({','.join('?' * len(dates))})", tuple(dates))
+    overall = median(v for _, v in samples) if len(samples) >= RUN_MIN_SAMPLES else None
+    overall_src = "全日實測"
+    if overall is None and last_seq > 1:
+        # 這個日期類型還沒有完整班次：退而用這條路線其他日期類型的全日中位數
+        others = fetch("", ())
+        if len(others) >= RUN_MIN_SAMPLES:
+            overall, overall_src = median(v for _, v in others), "其他日實測"
+    per_slot: list[tuple[float, str]] = []
+    for i in range(SLOT_COUNT):
+        center = DAY_START + i * SLOT_MIN + SLOT_MIN / 2
+        near = [v for t, v in samples if abs(t - center) <= RUN_WINDOW_MIN + SLOT_MIN / 2]
+        if len(near) >= RUN_MIN_SAMPLES:
+            per_slot.append((median(near), "實測"))
+        elif overall is not None:
+            per_slot.append((overall, overall_src))
+        else:
+            per_slot.append((float(param_one_way), "路線設定"))
+    return {
+        "slots": per_slot,
+        "summary": {
+            "trips": len(samples),
+            "median_one_way": round(overall, 1) if overall is not None else None,
+            "param_one_way": param_one_way,
+            "min_one_way": round(min(v for v, _ in per_slot), 1),
+            "max_one_way": round(max(v for v, _ in per_slot), 1),
         },
     }
 
@@ -306,21 +416,29 @@ def _build_average_departures(slot_headways: list[float | None]) -> list[int]:
     return out
 
 
-def build_departures(headways: list[int]) -> list[int]:
-    """依每個時段的班距排出起站發車時間（一天中的第幾分鐘）"""
-    out, t = [], DAY_START
-    # 舊方案可能是較少時段存的，超出其時段數就停止，避免索引越界
-    while t < DAY_END and (t - DAY_START) // SLOT_MIN < len(headways):
+def build_departures(headways: list[int], start: int = DAY_START, slot_min: int = SLOT_MIN) -> list[int]:
+    """依每個時段的班距排出起站發車時間（一天中的第幾分鐘）；舊方案可傳入當時的起點與時段長度"""
+    out, t = [], start
+    end = start + len(headways) * slot_min
+    while t < end:
         out.append(t)
-        t += headways[(t - DAY_START) // SLOT_MIN]
+        t += headways[(t - start) // slot_min]
     return out
+
+
+def _plan_slot_layout(interval: dict) -> tuple[int, int]:
+    """方案存檔時的（起始分鐘, 時段長度）；舊方案沒存這兩個值，由第一個時段標籤推回，時段長度當時固定 30 分鐘"""
+    if "day_start" in interval and "slot_minutes" in interval:
+        return int(interval["day_start"]), int(interval["slot_minutes"])
+    hh, mm = (int(x) for x in interval["slots"][0]["label"].split(":"))
+    return hh * 60 + mm, 30
 
 
 def compute_overview(conn: sqlite3.Connection, route_id: str, day_type: str) -> dict:
     """排班對照：共用同一份路線與預測資料，省去重複查詢"""
     check_day_type(day_type)
     route = get_route(conn, route_id)
-    preloaded = load_forecast(conn, route_id, day_type)
+    preloaded = load_forecast(conn, route_id, day_type, "departure")
     return {
         "interval": compute_interval(conn, route_id, day_type, route_in=route, preloaded=preloaded),
         "curves": route_curves(conn, route_id, day_type, preloaded=preloaded, stops_in=route["stops"]),
@@ -343,7 +461,7 @@ def _format_plan_row(r, include_payload: bool = True) -> dict:
 
 def create_plan(conn: sqlite3.Connection, route_id: str) -> dict:
     route = get_route(conn, route_id)
-    payload = {dt: compute_interval(conn, route_id, dt, route_in=route) for dt in DAY_TYPES}
+    payload = {dt: compute_interval(conn, route_id, dt, route_in=route, include_travel=True) for dt in DAY_TYPES}
     cur = conn.execute("INSERT INTO plans (route_id, payload) VALUES (?, ?)",
                        (route_id, json.dumps(payload, ensure_ascii=False)))
     return get_plan(conn, cur.lastrowid, include_payload=False)
@@ -381,11 +499,20 @@ def timetable(conn, plan_id: int, day_type: str) -> dict:
     plan = get_plan(conn, plan_id)
     route = get_route(conn, plan["route_id"])
     interval = plan["payload"][day_type]
-    deps = build_departures([s["recommended"] for s in interval["slots"]])
+    start, slot_min = _plan_slot_layout(interval)
+    deps = build_departures([s["recommended"] for s in interval["slots"]], start, slot_min)
     stops = route["stops"]
-    one_way = route["params"]["one_way_minutes"]
     n = len(stops)
-    offsets = [round(one_way * (s["seq"] - 1) / (n - 1)) for s in stops]
+
+    travel = interval.get("travel_minutes")
+
+    def offsets_for(dep: int) -> list[int]:
+        """各站相對起站的到站分鐘：優先用方案存的各站實測行駛時間；舊方案用該時段單程時間（或路線設定值）按站序比例分配"""
+        i = min(len(interval["slots"]) - 1, (dep - start) // slot_min)
+        if travel and len(travel[i]) == n and all(v is not None for v in travel[i]) and travel[i][-1] > 0:
+            return [int(v) for v in travel[i]]
+        one_way = interval["slots"][i].get("one_way_minutes") or route["params"]["one_way_minutes"]
+        return [round(one_way * (s["seq"] - 1) / max(1, n - 1)) for s in stops]
 
     by_hour: dict[int, list[str]] = {}
     for d in deps:
@@ -398,7 +525,8 @@ def timetable(conn, plan_id: int, day_type: str) -> dict:
         "trip_count": len(deps),
         "by_hour": [{"hour": f"{h % 24:02d}", "minutes": m} for h, m in sorted(by_hour.items())],
         "stops": [s["stop_name"] for s in stops],
-        "trips": [[fmt_minutes(d + off) for off in offsets] for d in deps],
+        "trips": [[fmt_minutes(d + off) for off in offsets_for(d)] for d in deps],
+        "travel_source": "實測行駛時間" if travel else "單程時間按站序平均分配",
     }
 
 
