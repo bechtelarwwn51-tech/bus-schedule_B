@@ -5,26 +5,24 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>週期排班推薦</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700;900&family=JetBrains+Mono:wght@400;600&display=swap">
-  <link rel="stylesheet" href="/style.css?v=20261205">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700&family=JetBrains+Mono:wght@400;600&display=swap">
+  <link rel="stylesheet" href="/style.css?v=20261207b">
   <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"></script>
 </head>
 <body>
   <header class="topbar">
-    <a class="brand" href="#/">
-      <span class="brand-mark" aria-hidden="true">
-        <svg width="22" height="22" viewBox="0 0 22 22"><path d="M2 16 H6 V8 H10 V5 H14 V11 H18 V16 H20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round"/></svg>
-      </span>
-      <span>
+    <div class="topbar-in">
+      <a class="brand" href="#/">
         <b>週期排班推薦</b>
         <small>依各時段上下車人數推薦每週循環班表</small>
-      </span>
-    </a>
-    <nav class="topnav">
-      <a href="#/" id="nav-routes">路線列表</a>
-      <button type="button" class="btn btn-sm" id="nav-auth" hidden></button>
-      <a href="#/new" class="btn btn-primary" id="nav-new">＋ 新增路線</a>
-    </nav>
+      </a>
+      <nav class="topnav">
+        <a href="#/" id="nav-routes">路線列表</a>
+        <span class="topnav-sep" aria-hidden="true"></span>
+        <button type="button" class="btn btn-ghost btn-sm" id="nav-auth" hidden></button>
+        <a href="#/new" class="btn btn-primary btn-sm" id="nav-new">新增路線</a>
+      </nav>
+    </div>
   </header>
 
   <main id="app" class="page" aria-live="polite"></main>
@@ -58,6 +56,6 @@
   </dialog>
 
   <div id="toast" class="toast" role="status" hidden></div>
-  <script src="/app.js?v=20261205"></script>
+  <script src="/app.js?v=20261207b"></script>
 </body>
 </html>

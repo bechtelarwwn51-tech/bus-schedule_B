@@ -125,7 +125,9 @@ function updateAuthButton() {
     return;
   }
   btn.hidden = false;
-  btn.textContent = authState.unlocked ? "🔓 管理已解鎖" : "🔒 管理解鎖";
+  btn.innerHTML = authState.unlocked
+    ? `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.5-1.5"/></svg>管理已解鎖`
+    : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>管理解鎖`;
 }
 
 async function refreshAuth(force = false) {
@@ -365,7 +367,7 @@ async function renderList(seq) {
 
   app.replaceChildren(h(`
     <div class="spread">
-      <div><p class="eyebrow">1.0 管理路線</p><h1>路線列表</h1></div>
+      <div><p class="eyebrow">管理路線</p><h1>路線列表</h1></div>
       <div class="row">
         <button class="btn" id="demo-btn" type="button">載入範例資料</button>
         <a class="btn btn-primary" href="#/new" id="list-new-btn">＋ 新增路線</a>
@@ -449,7 +451,7 @@ async function renderNew() {
   let pendingCollector = null;
 
   app.replaceChildren(h(`
-    <div><p class="eyebrow">1.0 管理路線</p><h1>新增路線</h1></div>
+    <div><p class="eyebrow">管理路線</p><h1>新增路線</h1></div>
 
     <div class="card">
       <div class="spread">
@@ -804,7 +806,7 @@ async function tabData(body, route, _st, seq, prefetched = null) {
     <div class="card">
       <div class="spread"><h2>目前的上下車資料</h2><span class="hint">資料儲存 D2</span></div>
       ${s.record_count ? "" : `<div class="msg warn">${live.bound
-        ? "這條路線已開啟自動蒐集！公車跑完全程抵達終點後會自動寫入下方統計，先看看上方「即時線上車輛監看」確認追蹤進度。"
+        ? "這條路線已開啟自動蒐集。公車跑完全程抵達終點後會自動寫入下方統計，先看看上方「即時線上車輛監看」確認追蹤進度。"
         : "這條路線還沒有資料。請在下方上傳 records.csv，或回路線列表載入範例資料。"}</div>`}
       <div class="grid-3">
         <div class="stat"><b>${fmt(s.valid_record_count ?? s.record_count)}</b><span>筆有效紀錄${s.missing_record_count ? `（另有 ${fmt(s.missing_record_count)} 筆缺站不納入預測）` : "（每班每站一筆）"}</span></div>
