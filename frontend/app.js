@@ -124,10 +124,12 @@ function updateAuthButton() {
     btn.hidden = true;
     return;
   }
-  btn.hidden = false;
+  btn.hidden = true;  // 先隱藏：需要管理權限時會自動跳出解鎖視窗
   btn.innerHTML = authState.unlocked
-    ? `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.5-1.5"/></svg>管理已解鎖`
-    : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>管理解鎖`;
+    ? `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.5-1.5"/></svg><span class="lbl">管理已解鎖</span>`
+    : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg><span class="lbl">管理解鎖</span>`;
+  btn.title = authState.unlocked ? "管理已解鎖" : "管理解鎖";
+  btn.setAttribute("aria-label", btn.title);
 }
 
 async function refreshAuth(force = false) {
@@ -237,6 +239,21 @@ function clearLiveTimer() {
 }
 window.addEventListener("resize", () => charts.forEach((c) => c.resize()));
 
+// 手機上把長說明文字收進「說明」，點開才顯示
+function foldNotes(root = document) {
+  if (!window.matchMedia("(max-width: 600px)").matches) return;
+  root.querySelectorAll(".note:not(.note-folded)").forEach((el) => {
+    if (!el.textContent.trim()) return;
+    el.classList.add("note-folded");
+    const d = document.createElement("details");
+    d.className = "note-fold";
+    d.innerHTML = "<summary>說明</summary>";
+    el.replaceWith(d);
+    d.appendChild(el);
+  });
+}
+new MutationObserver(() => foldNotes()).observe(document.getElementById("app"), { childList: true, subtree: true, characterData: true });
+
 function makeChart(el) {
   if (!window.echarts) {
     el.replaceChildren(h(`<div class="msg warn">圖表套件沒有載入。這台電腦需要連上網路才能顯示圖表，請確認網路後重新整理。</div>`));
@@ -248,11 +265,15 @@ function makeChart(el) {
   return c;
 }
 
+const isNarrow = () => window.matchMedia("(max-width: 600px)").matches;
 function chartBase() {
+  const n = isNarrow();
   return {
-    textStyle: { fontFamily: css("--f-body"), color: css("--ink") },
-    grid: { left: 56, right: 24, top: 56, bottom: 64 },
-    legend: { top: 0, textStyle: { color: css("--muted") } },
+    textStyle: { fontFamily: css("--f-body"), color: css("--ink"), fontSize: n ? 11 : 12 },
+    grid: { left: n ? 44 : 56, right: n ? 12 : 24, top: 56, bottom: 64 },
+    legend: n
+      ? { top: 0, type: "scroll", itemWidth: 16, itemHeight: 8, itemGap: 12, pageIconSize: 10, textStyle: { color: css("--muted"), fontSize: 11 }, pageTextStyle: { color: css("--muted") } }
+      : { top: 0, textStyle: { color: css("--muted") } },
     tooltip: { trigger: "axis", backgroundColor: css("--panel"), borderColor: css("--line"), textStyle: { color: css("--ink") } },
   };
 }
@@ -367,10 +388,10 @@ async function renderList(seq) {
 
   app.replaceChildren(h(`
     <div class="spread">
-      <div><p class="eyebrow">管理路線</p><h1>路線列表</h1></div>
+      <div><h1>路線列表</h1></div>
       <div class="row">
         <button class="btn" id="demo-btn" type="button">載入範例資料</button>
-        <a class="btn btn-primary" href="#/new" id="list-new-btn">＋ 新增路線</a>
+        <a class="btn btn-primary" href="#/new" id="list-new-btn">新增路線</a>
       </div>
     </div>
     ${collectorBar}
@@ -378,9 +399,9 @@ async function renderList(seq) {
       <div class="card empty">
         <h2>還沒有任何路線</h2>
         <p class="muted">可以從「新增路線」直接匯入真實臺北市公車開啟自動蒐集，或先載入 8 週範例資料看看完整預測與排班效果。</p>
-        <div class="row"><a class="btn btn-primary" href="#/new" id="empty-new-btn">＋ 新增臺北公車路線</a><button class="btn" id="demo-btn2" type="button">載入範例資料</button></div>
+        <div class="row"><a class="btn btn-primary" href="#/new" id="empty-new-btn">新增臺北公車路線</a><button class="btn" id="demo-btn2" type="button">載入範例資料</button></div>
       </div>`}
-    <p class="hint">「載入範例資料」會建立 R001、R002 兩條 8 週示範路線；不會影響你另外新增的真實公車路線。</p>
+    <p class="hint note">「載入範例資料」會建立 R001、R002 兩條 8 週示範路線；不會影響你另外新增的真實公車路線。</p>
   `));
 
   for (const id of ["demo-btn", "demo-btn2"]) {
@@ -451,7 +472,7 @@ async function renderNew() {
   let pendingCollector = null;
 
   app.replaceChildren(h(`
-    <div><p class="eyebrow">管理路線</p><h1>新增路線</h1></div>
+    <div><h1>新增路線</h1></div>
 
     <div class="card">
       <div class="spread">
@@ -481,7 +502,7 @@ async function renderNew() {
       </div>
       <h2>② 站點（依行駛順序）</h2>
       <div class="stops-editor" id="stops"></div>
-      <div class="row"><button type="button" class="btn btn-sm" id="add-stop">＋ 加一站</button>
+      <div class="row"><button type="button" class="btn btn-sm" id="add-stop">加一站</button>
         <span class="hint">站點代碼要和資料蒐集系統輸出的 stop_id 一致（從臺北公車匯入時會自動填好）。</span></div>
       <h2>③ 營運參數</h2>
       <div class="grid-form">
@@ -730,27 +751,28 @@ async function renderRoute(routeId, tab, seq) {
   app.replaceChildren(h(`
     <div class="route-head">
       <div style="display:flex;flex-direction:column;gap:6px;min-width:0">
-        <p class="eyebrow">${esc(route.route_id)}｜${esc(route.direction)}</p>
+        <p class="eyebrow"><span class="mono">${esc(route.route_id)}</span> · ${esc(route.direction)}</p>
         <h1>${esc(route.route_name)}</h1>
-        <div class="stopline">${route.stops.map((s) => `<span>${esc(s.stop_name)}</span>`).join("")}</div>
+        <details class="stops-fold"${route.stops.length <= 12 && !isNarrow() ? " open" : ""}>
+          <summary>${esc(route.stops[0]?.stop_name || "")} → ${esc(route.stops[route.stops.length - 1]?.stop_name || "")}<span class="hint">　共 ${route.stops.length} 站</span></summary>
+          <div class="stopline">${route.stops.map((s) => `<span>${esc(s.stop_name)}</span>`).join("")}</div>
+        </details>
       </div>
-      <div style="display:flex;flex-direction:column;gap:8px;align-items:flex-end">
-        <div class="chips">
-          <span class="chip">每車 <b>${p.seat_capacity}</b> 人</span>
-          <span class="chip">車輛 <b>${p.fleet_size}</b> 輛</span>
-          <span class="chip">單程 <b>${p.one_way_minutes}</b> 分</span>
-          <span class="chip">休息 <b>${p.layover_minutes}</b> 分</span>
-          <span class="chip">滿載率 <b>${Math.round(p.target_load_factor * 100)}%</b></span>
-          <span class="chip">最長班距 <b>${p.max_headway_minutes}</b> 分</span>
-        </div>
-        <div class="row">
-          <button class="btn btn-sm" id="edit-params" type="button">編輯參數</button>
-          <button class="btn btn-sm btn-danger" id="del-route" type="button">刪除路線</button>
-        </div>
+      <div class="row route-actions">
+        <button class="btn btn-sm" id="edit-params" type="button">編輯參數</button>
+        <button class="btn btn-sm btn-danger" id="del-route" type="button">刪除路線</button>
       </div>
     </div>
+    <dl class="specs">
+      <div><dt>每車載客</dt><dd>${p.seat_capacity}<small>人</small></dd></div>
+      <div><dt>可用車輛</dt><dd>${p.fleet_size}<small>輛</small></dd></div>
+      <div><dt>單程</dt><dd>${p.one_way_minutes}<small>分</small></dd></div>
+      <div><dt>端點休息</dt><dd>${p.layover_minutes}<small>分</small></dd></div>
+      <div><dt>目標滿載率</dt><dd>${Math.round(p.target_load_factor * 100)}<small>%</small></dd></div>
+      <div><dt>最長班距</dt><dd>${p.max_headway_minutes}<small>分</small></dd></div>
+    </dl>
     <nav class="tabs" role="tablist">
-      ${TABS.map((t) => `<a class="tab" role="tab" href="#/route/${encodeURIComponent(routeId)}/${t.key}" aria-selected="${t.key === tab}"><small>${t.no}</small>${t.label}</a>`).join("")}
+      ${TABS.map((t) => `<a class="tab" role="tab" href="#/route/${encodeURIComponent(routeId)}/${t.key}" aria-selected="${t.key === tab}">${t.label}</a>`).join("")}
     </nav>
     <section id="tab-body" style="display:flex;flex-direction:column;gap:16px"><p class="muted">載入中…</p></section>
   `));
@@ -804,7 +826,7 @@ async function tabData(body, route, _st, seq, prefetched = null) {
   body.replaceChildren(h(`
     ${live.bound ? `<div class="card" id="live-card"></div>` : ""}
     <div class="card">
-      <div class="spread"><h2>目前的上下車資料</h2><span class="hint">資料儲存 D2</span></div>
+      <div class="spread"><h2>目前的上下車資料</h2><span class="hint desk-only">資料儲存 D2</span></div>
       ${s.record_count ? "" : `<div class="msg warn">${live.bound
         ? "這條路線已開啟自動蒐集。公車跑完全程抵達終點後會自動寫入下方統計，先看看上方「即時線上車輛監看」確認追蹤進度。"
         : "這條路線還沒有資料。請在下方上傳 records.csv，或回路線列表載入範例資料。"}</div>`}
@@ -820,13 +842,13 @@ async function tabData(body, route, _st, seq, prefetched = null) {
     <div class="grid-2">
       <div class="card">
         <h2>上傳 records.csv</h2>
-        <p class="muted">同一班車、同一站重複上傳時，以新資料為準。不合格的班次會整班退回，並列出原因。</p>
+        <p class="muted note">同一班車、同一站重複上傳時，以新資料為準。不合格的班次會整班退回，並列出原因。</p>
         <div class="row"><input type="file" id="csv-file" accept=".csv,text/csv"><button class="btn btn-primary" id="csv-upload" type="button" disabled>匯入</button></div>
         <div id="upload-result"></div>
       </div>
       <div class="card">
         <h2>給資料蒐集系統的 API</h2>
-        <p class="muted">外部蒐集系統也可把資料送到下面的網址（JSON 陣列，欄位與 CSV 相同）。</p>
+        <p class="muted note">外部蒐集系統也可把資料送到下面的網址（JSON 陣列，欄位與 CSV 相同）。</p>
         <pre class="code">POST ${esc(origin)}/api/v1/routes/${esc(route.route_id)}/records</pre>
         <details><summary class="hint">CSV 格式範例</summary><pre class="code">${esc(CSV_EXAMPLE)}</pre></details>
         <a class="btn btn-sm" href="/docs" target="_blank" rel="noopener">開啟 API 說明頁</a>
@@ -868,7 +890,7 @@ async function tabData(body, route, _st, seq, prefetched = null) {
               ${busRows}
             </table>
           </div>
-          <p class="hint">說明：每台公車觀測滿 3 站以上並抵達終點（或收班折返）即會存檔入庫；半途才開始記錄或斷訊過久的站點會自動標記為「缺站」，保留紀錄但不納入預測計算。</p>
+          <p class="hint note">說明：每台公車觀測滿 3 站以上並抵達終點（或收班折返）即會存檔入庫；半途才開始記錄或斷訊過久的站點會自動標記為「缺站」，保留紀錄但不納入預測計算。</p>
         ` : `<div class="msg muted" style="background:var(--soft)">目前這個方向暫時沒有回傳車上人數的線上車輛（若剛建立路線，幾秒後按「立即更新」即可看到）。</div>`}
       `));
 
@@ -958,7 +980,7 @@ async function tabForecast(body, route, st, seq, prefetched = null) {
       </div>
       <div id="fc-note"></div>
       <div class="chart" id="fc-chart"></div>
-      <p class="hint" id="fc-hint"></p>
+      <p class="hint note" id="fc-hint"></p>
     </div>
   `));
   const chart = makeChart(document.getElementById("fc-chart"));
@@ -1194,7 +1216,7 @@ async function tabInterval(body, route, st, seq, prefetched = null) {
       <div id="iv-note"></div>
       <div class="grid-3" id="iv-stats"></div>
       <div class="chart" id="iv-chart"></div>
-      <p class="hint">班距越高，代表隔越久才一班。橘色實線是系統推薦班距，綠色虛線是從現有資料算出的現行班距；淡色帶為可行班距範圍，紅色時段代表車輛不足。</p>
+      <p class="hint note">班距越高，代表隔越久才一班。橘色實線是系統推薦班距，綠色虛線是從現有資料算出的現行班距；淡色帶為可行班距範圍，紅色時段代表車輛不足。</p>
     </div>
     <div class="card" id="iv-tt-card">
       <div class="spread">
@@ -1204,7 +1226,7 @@ async function tabInterval(body, route, st, seq, prefetched = null) {
       <div class="grid-2" id="iv-tt-compare"></div>
     </div>
     <div class="card">
-      <div class="spread"><h2>各時段計算結果</h2><span class="hint">尖峰載客量取預測區間上緣，比較保守</span></div>
+      <div class="spread"><h2>各時段計算結果</h2><span class="hint desk-only">尖峰載客量取預測區間上緣，比較保守</span></div>
       <div class="table-wrap scroll-y" id="iv-table"></div>
     </div>
     <details class="card">
@@ -1286,10 +1308,10 @@ async function tabInterval(body, route, st, seq, prefetched = null) {
           </div>
           ${renderSimpleTimetable(actTT.by_hour)}
           ${actTT.mode === "avg" && actTT.trip_count
-            ? `<p class="hint">依各時段實際觀測到的平均班距排出之代表性班表（未蒐集時段自動略過）。</p>`
+            ? `<p class="hint note">依各時段實際觀測到的平均班距排出之代表性班表（未蒐集時段自動略過）。</p>`
             : ""}
           ${actTT.has_inferred
-            ? `<p class="hint">標示 * 的時刻為半途開始追蹤之班次，依平均站間時間反推回起站的發車時刻。</p>`
+            ? `<p class="hint note">標示 * 的時刻為半途開始追蹤之班次，依平均站間時間反推回起站的發車時刻。</p>`
             : ""}
         </div>
         <div style="display:flex;flex-direction:column;gap:8px;min-width:0">
@@ -1298,7 +1320,7 @@ async function tabInterval(body, route, st, seq, prefetched = null) {
             <span class="pill ok">共 ${recTT.trip_count} 班</span>
           </div>
           ${renderSimpleTimetable(recTT.by_hour)}
-          <p class="hint">依上方各時段「推薦班距」自動排出的循環發車時刻，滿意可按右上角存成方案。</p>
+          <p class="hint note">依上方各時段「推薦班距」自動排出的循環發車時刻，滿意可按右上角存成方案。</p>
         </div>
       `));
     }
@@ -1361,7 +1383,7 @@ async function tabOverview(body, route, st, seq, prefetched = null) {
     <div class="card">
       <div class="spread">
         <div class="field">日期類型${segHTML("day", DAY_TYPES, st.dayType)}</div>
-        <p class="hint">下方時間軸是起站發車時間，上方是預計抵達時間（排班圖：抵達最擠站；各站圖：抵達本站）。滑鼠移到任一張圖，所有圖會對齊同一個發車時段</p>
+        <p class="hint note">下方時間軸是起站發車時間，上方是預計抵達時間（排班圖：抵達最擠站；各站圖：抵達本站）。滑鼠移到任一張圖，所有圖會對齊同一個發車時段</p>
       </div>
       <div id="ov-note"></div>
       <div>
@@ -1382,7 +1404,7 @@ async function tabOverview(body, route, st, seq, prefetched = null) {
             <span class="chip"><b style="color:var(--muted);opacity:.5">▇</b> 數據異常（內插估計）</span>
           </div>
         </div>
-        <p class="hint">這裡的時間軸是「班次從起站發車的時間」：例如 17:00 那一格，是 17:00～17:14 發出的車開到各站時的人數（已含行駛時間），所以和上方排班同一條時間軸。每站的縱軸刻度相同；排班看的是「全線最擠那一站的車上人數」，班次會跟著橘色底那幾段的曲線高低變化。</p>
+        <p class="hint note">這裡的時間軸是「班次從起站發車的時間」：例如 17:00 那一格，是 17:00～17:14 發出的車開到各站時的人數（已含行駛時間），所以和上方排班同一條時間軸。每站的縱軸刻度相同；排班看的是「全線最擠那一站的車上人數」，班次會跟著橘色底那幾段的曲線高低變化。</p>
         <div id="ov-stops"></div>
       </div>
     </div>
@@ -1527,7 +1549,7 @@ async function tabSchedule(body, route, st, seq, prefetched = null) {
 
   body.replaceChildren(h(`
     <div class="card">
-      <div class="spread"><h2>排班方案</h2><span class="hint">資料儲存 D4｜主管核定後才是正式班表</span></div>
+      <div class="spread"><h2>排班方案</h2><span class="hint desk-only">資料儲存 D4｜主管核定後才是正式班表</span></div>
       <div style="display:flex;flex-direction:column;gap:8px" id="plan-list">${planRows}</div>
     </div>
     <div class="card" id="tt-card">
@@ -1599,7 +1621,7 @@ async function tabSchedule(body, route, st, seq, prefetched = null) {
             <div class="table-wrap timetable" id="tt-arr"></div>
           </div>
         </div>
-        <p class="hint">預計抵達時間依${esc(t.travel_source || "單程時間按站序平均分配")}推算${t.travel_source === "實測行駛時間" ? "（各時段分別計算，尖峰較慢、離峰較快）" : "；重新存一次方案即可改用實測行駛時間"}。</p>
+        <p class="hint note">預計抵達時間依${esc(t.travel_source || "單程時間按站序平均分配")}推算${t.travel_source === "實測行駛時間" ? "（各時段分別計算，尖峰較慢、離峰較快）" : "；重新存一次方案即可改用實測行駛時間"}。</p>
         <details><summary class="muted">各站預估到站時間（${esc(t.travel_source || "依單程時間平均分配")}）</summary>
           <div class="table-wrap scroll-y" style="margin-top:10px"><table>
             <tr><th class="num">班次</th>${t.stops.map((s) => `<th class="num">${esc(s)}</th>`).join("")}</tr>${trips}
