@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>週期排班推薦</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700&family=JetBrains+Mono:wght@400;600&display=swap">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap">
   <link rel="stylesheet" href="/style.css?v=20261207e">
   <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"></script>
 </head>
@@ -30,9 +30,9 @@
   <dialog id="auth-dialog" class="modal">
     <form id="auth-form" method="dialog" class="modal-box">
       <h2>管理員解鎖</h2>
-      <p class="muted">瀏覽預測圖表、排班區間與下載班表不需密碼；新增或刪除路線、開關蒐集、匯入資料與核定方案需先驗證管理密碼。</p>
+      <p class="muted">查看圖表、排班區間與下載班表不需密碼。新增或刪除路線、開關蒐集、匯入資料與核定方案需要管理密碼。</p>
       <label class="field">管理密碼
-        <input type="password" id="auth-pwd" placeholder="請輸入管理密碼" autocomplete="current-password">
+        <input type="password" id="auth-pwd" autocomplete="current-password">
       </label>
       <div id="auth-err"></div>
       <div class="row" style="justify-content:flex-end">
@@ -45,7 +45,7 @@
   <dialog id="params-dialog" class="modal modal-wide">
     <form id="params-form" method="dialog" class="modal-box" novalidate>
       <h2>編輯營運參數</h2>
-      <p class="muted">修改後不會影響已蒐集的上下車紀錄或進行中的公車，排班區間會立即依新參數重算。</p>
+      <p class="muted">已蒐集的上下車紀錄與行駛中的車輛不受影響，排班區間會依新參數重算。</p>
       <div class="grid-form" id="params-fields"></div>
       <div id="params-err"></div>
       <div class="row" style="justify-content:flex-end">

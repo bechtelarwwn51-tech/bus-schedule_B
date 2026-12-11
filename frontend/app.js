@@ -478,7 +478,7 @@ async function renderNew() {
       <div class="spread">
         <div>
           <h2>從臺北市公車匯入（自動蒐集車上人數 RemainingNum）</h2>
-          <p class="muted">搜尋真實公車路線，一鍵帶入全部站牌與預估營運參數，建立後自動每 20 秒追蹤線上車輛。</p>
+          <p class="muted">搜尋公車路線，帶入全部站牌與預估營運參數。建立後每 20 秒更新一次線上車輛位置。</p>
         </div>
         <button type="button" class="btn btn-sm" id="tp-hot">瀏覽目前線上熱門路線</button>
       </div>
